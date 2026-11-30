@@ -23,7 +23,6 @@ public final class Drafter: @unchecked Sendable {
         public var roSources = ["full:24"]
         public var prevRank = 12
         public var pfSrc = false, pfHorizon = false, confHead = false
-        public var moeTopK: Int? = nil
     }
     public let layout: Layout
     /// The confidence head refitted on the target's greedy text (the head trained on sampled rollouts, where later
@@ -31,15 +30,6 @@ public final class Drafter: @unchecked Sendable {
     /// with EMBLA_CONF_REFIT), per drafted position 7 coefficients over the head's terms,
     /// c = σ(a·(w_h·rms(h)) + b·(w_g·g) + Σ_j c_j·scalar_j + d). Without the file, the head as trained.
     public var confFit: [[Float]]? = nil
-    /// The block-routed MoE beside each layer's dense MLP (`layers.i.moe`): routed experts (0:
-    /// none), their width, and how many a block reads (EMBLA_DRAFT_MOEK, default the config's moe_topk, else 3). One
-    /// routing decision a block from the mean of its 8 positions' router logits (the router is linear), so the block
-    /// reads k experts' weights a layer.
-    public let moeE: Int, moeH: Int, moeK: Int
-    /// MoE: router logits [8][E], the experts' dgemv slots ([layers][E][2]: fc, proj), the chosen experts' gated hidden.
-    let RL, PT, MFC: MTLBuffer
-    let pMoeFc, pMoeProj: MTLComputePipelineState
-    static let dgSlot = 256
     /// Attention-residual sources before the sublayers': the block input, and (pf_src) the target's anchor state.
     var lead: Int { 1 + (layout.pfSrc ? 1 : 0) }
     /// The path selector walks the top 16 (false: each position's top-1).
@@ -86,7 +76,6 @@ public final class Drafter: @unchecked Sendable {
             lay.pfSrc = (c["pf_src"] as? Bool) ?? false
             lay.pfHorizon = (c["pf_horizon"] as? Bool) ?? false
             lay.confHead = (c["conf_head"] as? Bool) ?? false
-            lay.moeTopK = c["moe_topk"] as? Int
         }
         layout = lay
         let cj = url.deletingPathExtension().appendingPathExtension("conf.json")
@@ -123,25 +112,9 @@ public final class Drafter: @unchecked Sendable {
         LOG = f(7 * vocabSize); U = f(7 * 16); TOP = ctx.buffer(Int32.self, count: 7 * 16); QH = f(7 * 256); HH = f(7 * 256)
         PD = f(16); PF = f(d); draft = ctx.buffer(UInt32.self, count: 8)
         GO = f(7 * 256); CS = f(7 * 4); CONF = f(8); CZC = f(7 * 6)
-        moeE = (try? weights.tensor("layers.0.moe.router.weight").shape[0]) ?? 0
-        moeH = moeE > 0 ? try weights.tensor("layers.0.moe.fc.0.weight").shape[0] : 0
-        moeK = moeE > 0 ? min(moeE, Int(ProcessInfo.processInfo.environment["EMBLA_DRAFT_MOEK"] ?? "") ?? lay.moeTopK ?? 3) : 0
-        guard moeE <= 32 && moeK <= 4 else { throw EngineError.badFile("drafter MoE: \(moeE) experts, \(moeK) a block (kernels: at most 32, 4)") }
-        let slotF = Self.dgSlot / 4
-        RL = f(8 * max(moeE, 1)); PT = f(layers * max(moeE, 1) * 2 * slotF); MFC = f(max(moeK, 1) * 8 * max(moeH, 1))
-        pMoeFc = try ctx.pipeline("d_moe_fc", source: src, macros: ["GSG": Self.gsg, "DRB": Self.drb])
-        pMoeProj = try ctx.pipeline("d_moe_proj", source: src, macros: ["GSG": Self.gsg, "DRB": Self.drb])
-        // the experts' dgemv params, ready for the kernels to read by the chosen expert's index
-        for i in 0 ..< layers where moeE > 0 {
-            for e in 0 ..< moeE {
-                for (w, name) in ["fc", "proj"].enumerated() {
-                    let m = try mat("layers.\(i).moe.\(name).\(e)")
-                    let (ldx, ldy) = w == 0 ? (d, moeH) : (moeH, d)
-                    var g = DG(w: m.w, s: m.s, b: m.b, O: Int32(m.O), K: Int32(m.K), T: 8, ldx: Int32(ldx), ldy: Int32(ldy),
-                               rowmap: 0, cap: 15)
-                    memcpy(PT.contents() + ((i * moeE + e) * 2 + w) * Self.dgSlot, &g, MemoryLayout<DG>.size)
-                }
-            }
+        // the dense drafter only: a block-routed MoE drafter (routed experts beside each layer's MLP) is not run here
+        if weights.tensors.keys.contains(where: { $0.contains(".moe.") }) {
+            throw EngineError.unsupported("\(url.lastPathComponent): a drafter with routed experts (layers.i.moe); only the dense drafter runs")
         }
     }
 
@@ -179,8 +152,6 @@ public final class Drafter: @unchecked Sendable {
         enc.setBuffer(gate?.0 ?? W, offset: gate?.1 ?? 0, index: 5)
         dispatchGEMM(enc, O)
     }
-
-    struct DMoe { var tab, dw, ds, db: UInt64; var dK, E, k, H: Int32 }
 
     func dispatchGEMM(_ enc: DEnc, _ O: Int) {
         if kernel == "gemm8" {
@@ -312,38 +283,8 @@ public final class Drafter: @unchecked Sendable {
             barrier()
             enc.label = "mlp"
             dgemv(enc, try mat(p + "fc"), x: HC, ldx: d, y: FC, ldy: mlp, T: 8, epi: 1)
-            if moeE > 0 {
-                // the routed experts (d_moe_fc / d_moe_proj route for themselves from the router's logits); the
-                // projection sums the dense proj and the chosen experts' over their concatenated inputs
-                dgemv(enc, try mat(p + "moe.router"), x: HC, ldx: d, y: RL, ldy: moeE, T: 8)
-                barrier()
-                enc.label = "moe"
-                let dp = try mat(p + "proj")
-                var mp = DMoe(tab: UInt64(i * moeE * 2 * Self.dgSlot), dw: dp.w, ds: dp.s, db: dp.b, dK: Int32(mlp),
-                              E: Int32(moeE), k: Int32(moeK), H: Int32(moeH))
-                let tg = MTLSize(width: 32 * Self.gsg, height: 1, depth: 1), rows = 8 * Self.drb
-                enc.setComputePipelineState(pMoeFc)
-                enc.setBuffer(W, offset: 0, index: 0)
-                enc.setBytes(&mp, length: MemoryLayout<DMoe>.stride, index: 1)
-                enc.setBuffer(HC, offset: 0, index: 2)
-                enc.setBuffer(MFC, offset: 0, index: 3)
-                enc.setBuffer(RL, offset: 0, index: 4)
-                enc.setBuffer(PT, offset: 0, index: 5)
-                enc.dispatchThreadgroups(MTLSize(width: (moeH + rows - 1) / rows, height: moeK, depth: 1), threadsPerThreadgroup: tg)
-                barrier()
-                enc.setComputePipelineState(pMoeProj)
-                enc.setBuffer(W, offset: 0, index: 0)
-                enc.setBytes(&mp, length: MemoryLayout<DMoe>.stride, index: 1)
-                enc.setBuffer(FC, offset: 0, index: 2)
-                enc.setBuffer(Y, offset: 0, index: 3)
-                enc.setBuffer(RL, offset: 0, index: 4)
-                enc.setBuffer(PT, offset: 0, index: 5)
-                enc.setBuffer(MFC, offset: 0, index: 6)
-                enc.dispatchThreadgroups(MTLSize(width: (d + rows - 1) / rows, height: 1, depth: 1), threadsPerThreadgroup: tg)
-            } else {
-                barrier()
-                dgemv(enc, try mat(p + "proj"), x: FC, ldx: mlp, y: Y, ldy: d, T: 8)
-            }
+            barrier()
+            dgemv(enc, try mat(p + "proj"), x: FC, ldx: mlp, y: Y, ldy: d, T: 8)
             barrier()
             enc.label = "conv"
             try conv(enc, p + "conv_mo", input: Y, out: src, outOff: (lead + 1 + 2 * i) * slot, add: true)

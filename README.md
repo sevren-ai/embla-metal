@@ -136,7 +136,7 @@ its kernels are not written for, rather than running it wrong.
 (`Drafter`, `drafter.safetensors` in the model repository). Embla 1 has no drafter. The drafter's layout
 comes from the file's config: each layer's target caches (Embla 1.1's reads the loop's second-pass rings of layers 14
 and 15, layer 7's cache and layer 16's; `full:<l>` is the cache of l's `kv_sources` owner), the target's anchor state
-as an attention-residual source (`pf_src`, `pf_horizon`), an optional block-routed MoE, and a confidence head.
+as an attention-residual source (`pf_src`, `pf_horizon`), and a confidence head.
 
 A block: the drafter drafts 7 tokens from the anchor (4-bit weights, every matrix read once for the block's 8
 positions; ~2 ms on the iPhone 18 Pro), its confidence head gives each draft the probability that the target accepts
