@@ -147,15 +147,23 @@ for (const k of ["system", "temperature", "top_p", "max_tokens"]) {
 // The speculative toggle, shown when the server has a drafter (`embla serve --drafter`)
 $("speculative").checked = store.get("speculative") === "1";
 $("speculative").addEventListener("change", () => store.set("speculative", $("speculative").checked ? "1" : "0"));
+let modelTitle = "Embla";
 fetch("/v1/models").then((r) => r.json()).then((m) => {
-  if (m.data && m.data[0] && m.data[0].speculative) $("specLabel").hidden = false;
+  const d = m.data && m.data[0];
+  if (d && d.speculative) $("specLabel").hidden = false;
+  if (d && d.title) {
+    modelTitle = d.title;
+    const h = document.querySelector(".empty h2");
+    if (h) h.textContent = modelTitle;
+  }
 }).catch(() => {});
 
 function newChat() {
   if (controller) controller.abort();
   history = [];
   log.innerHTML = '<div class="empty">' + document.querySelector("header .mark").outerHTML
-    + '<h2>Embla 1</h2>Running on this Mac with embla-metal.</div>';
+    + '<h2></h2>Running on this Mac with embla-metal.</div>';
+  log.querySelector(".empty h2").textContent = modelTitle;
   input.focus();
 }
 newChat();

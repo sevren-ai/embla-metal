@@ -12,6 +12,8 @@ public final class Server: @unchecked Sendable {
     let model: ChatModel
     let name: String
     public var modelName: String { name }
+    /// The model's name for people (the chat page's): Embla 1.1 is Embla 1 with the looped block.
+    public var title: String { model.engine.config.loop == nil ? "Embla 1" : "Embla 1.1" }
     let listener: NWListener
     let io = DispatchQueue(label: "embla.http", attributes: .concurrent)
     let gen = DispatchQueue(label: "embla.generate", qos: .userInitiated)
@@ -55,7 +57,7 @@ public final class Server: @unchecked Sendable {
         case ("GET", "/health"):
             c.json(200, ["status": "ok"])
         case ("GET", "/v1/models"):
-            c.json(200, ["object": "list", "data": [["id": name, "object": "model", "created": 0, "owned_by": "sevren-ai",
+            c.json(200, ["object": "list", "data": [["id": name, "title": title, "object": "model", "created": 0, "owned_by": "sevren-ai",
                                                        "context_length": model.engine.maxContext,
                                                        "speculative": model.drafter != nil]]])
         case ("POST", "/v1/chat/completions"), ("POST", "/chat/completions"):
