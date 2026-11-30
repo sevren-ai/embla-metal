@@ -252,11 +252,12 @@ public final class Engine: @unchecked Sendable {
         }
         if let l = c.loop {
             need(l.lowerBound > c.engram.layer && l.lowerBound % c.resBlock == 0 && l.upperBound % c.resBlock == 0,
-                 "loop_layers \(l): whole AttnRes blocks after the engram's layer")
-            need(l.upperBound <= c.prefillLayers, "loop_layers \(l): past the prefill half (num_prefill_layers \(c.prefillLayers))")
-            need(l.allSatisfy { c.attention[$0] == .sliding }, "loop_layers \(l): only sliding layers are looped")
+                 "loop_config \(l): whole AttnRes blocks after the engram's layer")
+            need(l.upperBound <= c.prefillLayers, "loop_config \(l): past the prefill half (num_prefill_layers \(c.prefillLayers))")
+            need(l.allSatisfy { c.attention[$0] == .sliding }, "loop_config \(l): only sliding layers are looped")
         }
-        need(c.loop == nil ? c.loopMLPSkip.isEmpty : c.loopMLPSkip.isSubset(of: Set(c.loop!)), "loop_mlp_skip_layers outside loop_layers")
+        need(c.loop == nil ? c.loopMLPSkip.isEmpty : c.loopMLPSkip.isSubset(of: Set(c.loop!)), "loop_config's mlp_skip_layers outside the loop")
+        for i in c.routerMixLayers { need(i < c.layers && c.mlp[i] == .moe, "router_mix_layers \(i): not an MoE layer") }
         need(c.attention.first == .sliding, "layer 0's attention \(c.attention.first.map(\.rawValue) ?? "-")")
         for i in 0 ..< c.layers where c.attention[i] == .sparse { need(c.blockFull(i) != nil, "sparse layer \(i) has no full layer before it") }
         let full = Set((0 ..< c.layers).filter { c.attention[$0] == .full })

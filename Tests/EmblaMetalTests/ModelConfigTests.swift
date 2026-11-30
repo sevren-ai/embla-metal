@@ -75,12 +75,8 @@ func embla11Config() -> [String: Any] {
     var j = embla1Config()
     j["kv_sources"] = ["7": 7, "16": 16, "20": 16, "24": 16, "28": 16]
     j["kv_mix_layers"] = [16]
-    j["moe_router_mix"] = true
-    j["moe_router_mix_layers"] = 12
-    j["loop_layers"] = [8, 16]
-    j["loop_passes"] = 2
-    j["loop_pass_form"] = "full"
-    j["loop_mlp_skip_layers"] = [14, 15]
+    j["router_mix_layers"] = [2, 3, 4, 5] + Array(8 ..< 16)
+    j["loop_config"] = ["start": 8, "end": 16, "num_passes": 2, "mlp_skip_layers": [[Int](), [14, 15]]] as [String: Any]
     var mlp = ["dense"] + [String](repeating: "sparse", count: 31)
     for i in [1, 6, 7] { mlp[i] = "none" }
     j["mlp_layer_types"] = mlp
@@ -110,9 +106,16 @@ func embla11Config() -> [String: Any] {
 
 @Test func aLoopTheEngineDoesNotRunIsRefused() throws {
     var j = embla11Config()
-    j["loop_layers"] = [16, 24]   // past the prefill half, and full layers in it
+    j["loop_config"] = ["start": 16, "end": 24, "num_passes": 2]   // past the prefill half, and full layers in it
     #expect(throws: EngineError.self) { try Engine.check(parse(j)) }
     j = embla11Config()
-    j["loop_pass_form"] = "shared"
-    #expect(try parse(j).unknownOptions == ["loop_pass_form"])
+    j["loop_config"] = ["start": 8, "end": 16, "num_passes": 2, "pass_form": "shared"]
+    #expect(try parse(j).unknownOptions == ["loop_config.pass_form"])
+    j["loop_config"] = ["start": 8, "end": 16, "num_passes": 3]
+    #expect(try parse(j).unknownOptions == ["loop_config.num_passes"])
+    j["loop_config"] = ["start": 8, "end": 16, "num_passes": 2, "mlp_skip_layers": [[14], [15]]]
+    #expect(try parse(j).unknownOptions == ["loop_config.mlp_skip_layers"])
+    j = embla11Config()
+    j["router_mix_layers"] = [1]   // layer 1 has no MLP
+    #expect(throws: EngineError.self) { try Engine.check(parse(j)) }
 }

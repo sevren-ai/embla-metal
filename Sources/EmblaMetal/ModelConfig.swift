@@ -40,15 +40,14 @@ public struct ModelConfig: Sendable, Equatable {
     /// Full layers that project their own K/V from a mix of their own (`kv_mix_layers`), apart from
     /// their query's input.
     public var kvMixLayers: Set<Int>
-    /// MoE layers whose router reads a mix of its own (`moe_router_mix`, `moe_router_mix_layers`: the
-    /// first n MoE layers, 0 all of them); the experts read the MLP's mix.
-    public var routerMix: Bool, routerMixLayers: Int
-    /// A looped range of whole AttnRes blocks (`loop_layers`, [lo, hi)), run a second time after the
+    /// MoE layers whose router reads a mix of its own (`router_mix_layers`); the experts read the MLP's mix.
+    public var routerMixLayers: Set<Int>
+    /// A looped range of whole AttnRes blocks (`loop_config`'s [start, end)), run a second time after the
     /// first pass completes them, with pseudo-queries and sliding K/V of its own: each looped block b
     /// then has a second source b* = b + loop_alpha (b' - b), and every later mix weights b and b* with
     /// logit offsets of their own (`loop_src_bias`).
     public var loop: Range<Int>?
-    /// Looped layers whose second pass skips its MLP (`loop_mlp_skip_layers`).
+    /// Looped layers whose second pass skips its MLP (`loop_config`'s `mlp_skip_layers`, the second pass's list).
     public var loopMLPSkip: Set<Int>
 
     public struct Engram: Sendable, Equatable {
@@ -112,10 +111,7 @@ public struct ModelConfig: Sendable, Equatable {
     public func loopHasMLP(_ j: Int) -> Bool { mlp[j] != .none && !loopMLPSkip.contains(j) }
 
     /// Whether MoE layer i's router reads a mix of its own.
-    public func hasRouterMix(_ i: Int) -> Bool {
-        guard routerMix && mlp[i] == .moe else { return false }
-        return routerMixLayers == 0 || (0 ..< i).filter { mlp[$0] == .moe }.count < routerMixLayers
-    }
+    public func hasRouterMix(_ i: Int) -> Bool { routerMixLayers.contains(i) }
 
     /// The mixes layer i's MLP input takes: its own, and its router's.
     public func mlpMixes(_ i: Int) -> Int { hasMLP(i) ? (hasRouterMix(i) ? 2 : 1) : 0 }
@@ -153,8 +149,7 @@ public struct ModelConfig: Sendable, Equatable {
         "shared_expert_intermediate_size", "intermediate_size", "rms_norm_eps", "final_logit_softcapping",
         "rope_parameters", "layer_types", "mlp_layer_types", "kv_sources", "engram_layer", "engram_conv", "engram_heads",
         "engram_head_dim", "engram_page_heads", "engram_pages", "engram_page_bytes", "engram_orders", "engram_table",
-        "engram_hash", "use_qk_norm", "attn_res_weights", "kv_mix_layers", "moe_router_mix", "moe_router_mix_layers",
-        "loop_layers", "loop_passes", "loop_pass_form", "loop_mlp_skip_layers",
+        "engram_hash", "use_qk_norm", "attn_res_weights", "kv_mix_layers", "router_mix_layers", "loop_config",
         // bookkeeping: no effect on the forward the engine runs
         "architectures", "model_type", "dtype", "torch_dtype", "bos_token_id", "eos_token_id", "pad_token_id",
         "initializer_range", "engram_init_std", "max_position_embeddings", "tie_word_embeddings", "transformers_version",
@@ -220,23 +215,35 @@ public struct ModelConfig: Sendable, Equatable {
             return a.map(\.intValue)
         }
         kvMixLayers = Set(try ints("kv_mix_layers"))
-        routerMix = c["moe_router_mix"] as? Bool ?? false
-        routerMixLayers = (c["moe_router_mix_layers"] as? NSNumber)?.intValue ?? 0
-        let lp = try ints("loop_layers")
-        guard lp.isEmpty || (lp.count == 2 && lp[0] < lp[1]) else { throw bad("loop_layers") }
-        loop = lp.isEmpty ? nil : lp[0] ..< lp[1]
-        loopMLPSkip = Set(try ints("loop_mlp_skip_layers"))
-
+        routerMixLayers = Set(try ints("router_mix_layers"))
+        // loop_config: {"start", "end", "num_passes", "mlp_skip_layers": one list per pass}
         var unknown: [String] = []
+        if let v = c["loop_config"], !(v is NSNull) {
+            guard let lc = v as? [String: Any], let s = (lc["start"] as? NSNumber)?.intValue,
+                  let e = (lc["end"] as? NSNumber)?.intValue, s < e, let n = (lc["num_passes"] as? NSNumber)?.intValue
+            else { throw bad("loop_config") }
+            var skips: [[Int]] = []
+            if let sk = lc["mlp_skip_layers"], !(sk is NSNull) {
+                guard let a = sk as? [[NSNumber]] else { throw bad("loop_config.mlp_skip_layers") }
+                skips = a.map { $0.map(\.intValue) }
+            }
+            loop = s ..< e
+            loopMLPSkip = Set(skips.count > 1 ? skips[1] : [])
+            // the loop as this parser describes it: two passes, the first with every MLP, the second a full one
+            if n != 2 { unknown.append("loop_config.num_passes") }
+            if !(skips.isEmpty || (skips.count == n && skips[0].isEmpty)) { unknown.append("loop_config.mlp_skip_layers") }
+            for k in lc.keys where !["start", "end", "num_passes", "mlp_skip_layers"].contains(k) { unknown.append("loop_config.\(k)") }
+        } else {
+            loop = nil
+            loopMLPSkip = []
+        }
+
         for k in c.keys where !Self.known.contains(k) { unknown.append(k) }
         // values of read keys this parser describes only in their default form
         if let qk = c["use_qk_norm"] as? Bool, !qk { unknown.append("use_qk_norm") }
         if let w = c["attn_res_weights"] as? String, w != "softmax" { unknown.append("attn_res_weights") }
         if let t = c["engram_table"] as? String, t != "sparse" { unknown.append("engram_table") }
         if let h = c["engram_hash"] as? String, h != "page" { unknown.append("engram_hash") }
-        // the loop as this parser describes it: two passes, the second a full one (attention and MLP)
-        if let n = c["loop_passes"] as? NSNumber, n.intValue != (lp.isEmpty ? 1 : 2) { unknown.append("loop_passes") }
-        if let f = c["loop_pass_form"] as? String, f != "full" { unknown.append("loop_pass_form") }
         unknownOptions = unknown.sorted()
 
         guard attention.count == layers else { throw bad("layer_types (\(attention.count) for \(layers) layers)") }

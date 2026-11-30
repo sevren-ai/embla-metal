@@ -122,10 +122,10 @@ its kernels are not written for, rather than running it wrong.
 
 - **Embla 1:** sliding, full and sparse attention layers, MoE and dense MLPs, the engram table
   after layer 0 and AttnRes mixes over blocks of 4 layers.
-- **Embla 1.1:** Embla 1's options and an encoder block range run twice (`loop_layers`; the second
+- **Embla 1.1:** Embla 1's options and an encoder block range run twice (`loop_config`; the second
   pass has its own pseudo-queries and sliding K/V rings, and each looped block then has a second
   source b* = b + loop_alpha (b' - b), weighted by later mixes with logit offsets of their own),
-  routers that read a mix of their own (`moe_router_mix`), a full layer that projects its K/V from
+  routers that read a mix of their own (`router_mix_layers`), a full layer that projects its K/V from
   its own mix (`kv_mix_layers`) and layers without an MLP. The step is a list of passes (layers 0
   to 15, the loop's second pass, layers 16 to 31), which the decode step, the premixes and the
   batched prefill all follow.
