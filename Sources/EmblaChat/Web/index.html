@@ -39,6 +39,9 @@ button {
 }
 button:hover { border-color: var(--muted); }
 button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
+.toggle input { accent-color: var(--accent); margin: 0; }
+.toggle:has(input:checked) { color: var(--text); }
 #settingsBtn.on::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; }
 #settings {
   display: none; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel);
@@ -109,6 +112,7 @@ footer { padding: 10px 16px 16px; }
   <h1>Embla</h1>
   <span class="spacer"></span>
   <span class="dev mono">embla-metal · dev</span>
+  <label id="specLabel" class="toggle" hidden title="Speculative decoding with the drafter: greedy (temperature and top-p are not used)"><input id="speculative" type="checkbox"> Speculative</label>
   <button id="settingsBtn" type="button">Settings</button>
   <button id="newBtn" type="button">New chat</button>
 </header>
@@ -140,6 +144,12 @@ for (const k of ["system", "temperature", "top_p", "max_tokens"]) {
   if (v !== null) $(k).value = v;
   $(k).addEventListener("change", () => store.set(k, $(k).value));
 }
+// The speculative toggle, shown when the server has a drafter (`embla serve --drafter`)
+$("speculative").checked = store.get("speculative") === "1";
+$("speculative").addEventListener("change", () => store.set("speculative", $("speculative").checked ? "1" : "0"));
+fetch("/v1/models").then((r) => r.json()).then((m) => {
+  if (m.data && m.data[0] && m.data[0].speculative) $("specLabel").hidden = false;
+}).catch(() => {});
 
 function newChat() {
   if (controller) controller.abort();
@@ -250,6 +260,7 @@ $("composer").addEventListener("submit", async (e) => {
   const body = { messages: convo.slice(), stream: true, temperature: parseFloat($("temperature").value), top_p: parseFloat($("top_p").value) };
   const maxTokens = parseInt($("max_tokens").value, 10);
   if (maxTokens > 0) body.max_tokens = maxTokens;
+  if (!$("specLabel").hidden && $("speculative").checked) body.speculative = true;
 
   controller = new AbortController();
   setBusy(true);
@@ -314,6 +325,8 @@ $("composer").addEventListener("submit", async (e) => {
   if (timings && timings.predicted_n > 1) {
     parts.push((((timings.predicted_n - 1) / timings.predicted_ms) * 1000).toFixed(0) + " tok/s");
     parts.push(timings.predicted_n + " tokens");
+    if (timings.speculative) parts.push("speculative, " + timings.tau.toFixed(2) + " tokens a block"
+      + (timings.fallback_steps ? " (" + timings.fallback_steps + " plain steps)" : ""));
     parts.push("prompt " + timings.prompt_n + " tokens in " + timings.prompt_ms.toFixed(0) + " ms");
   }
   if (finish === "length") parts.push("hit the token limit");

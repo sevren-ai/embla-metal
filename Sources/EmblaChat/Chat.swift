@@ -7,6 +7,11 @@ public final class ChatModel: @unchecked Sendable {
     public let engine: Engine
     public let tokenizer: Tokenizer
     public let directory: URL
+    /// The speculative drafter (`--drafter`), if one is loaded: requests may then ask for speculative decoding.
+    public private(set) var drafter: Drafter?
+
+    /// Loads a DFlash drafter export (drafter.safetensors) for speculative decoding.
+    public func loadDrafter(_ url: URL) throws { drafter = try Drafter(engine: engine, url: url) }
 
     /// Any model the engine runs: `Engine` reads its config.json and refuses, by name, what it does not
     /// run (`Engine.check`); the model's name or type does not matter.
@@ -29,9 +34,11 @@ public final class ChatModel: @unchecked Sendable {
         /// reasons as usual; where its reasoning ends, the reply goes on from `<tool_call>` (and
         /// `<function=name>`), the tokens so far and those of the tag continuing from the prefix cache.
         public var forceCall: String?
+        /// Speculative decoding with the drafter (greedy: `sampling` is not used), when one is loaded.
+        public var speculative: Bool
 
         public init(prompt: [Int], maxTokens: Int, sampling: Sampling, stop: [String] = [], thinking: Bool, tools: Bool = false,
-                    forceCall: String? = nil) {
+                    forceCall: String? = nil, speculative: Bool = false) {
             self.prompt = prompt
             self.maxTokens = maxTokens
             self.sampling = sampling
@@ -39,6 +46,7 @@ public final class ChatModel: @unchecked Sendable {
             self.thinking = thinking
             self.tools = tools
             self.forceCall = forceCall
+            self.speculative = speculative
         }
     }
 
@@ -51,6 +59,9 @@ public final class ChatModel: @unchecked Sendable {
         /// Prompt tokens taken from the engine's prefix cache (an earlier request's) instead of computed.
         public var cachedTokens: Int
         public var promptMs: Double, decodeMs: Double
+        /// Speculative decoding: tokens a block (accepted drafts + 1), and decode steps taken while it lost.
+        public var tau: Double? = nil
+        public var fallbackSteps = 0
     }
 
     /// The tokens a conversation leaves for a reply.
@@ -61,16 +72,27 @@ public final class ChatModel: @unchecked Sendable {
         let t0 = Date()
         var firstAt: Date?
         var cached: Int?
-        let (finish, made) = Self.reply(r, tokenizer: tokenizer, generate: { [engine] prompt, count, onToken in
-            _ = engine.generate(prompt: prompt, count: count, sampling: r.sampling) { id in
+        var tau: Double?, fallbackSteps = 0
+        let (finish, made) = Self.reply(r, tokenizer: tokenizer, generate: { [engine, drafter] prompt, count, onToken in
+            func take(_ id: Int) -> Bool {
                 if firstAt == nil { firstAt = Date() }
                 return onToken(id)
+            }
+            // speculative when asked and a drafter is loaded (a forced call's second part too), else plain decode steps
+            if r.speculative, let drafter, prompt.count + 9 < engine.maxContext,
+               let (_, st) = try? engine.generateSpeculative(prompt: prompt, count: min(count, engine.maxContext - prompt.count - 8),
+                                                             drafter: drafter, onToken: take) {
+                tau = st.tau
+                fallbackSteps += st.decodeSteps
+            } else {
+                _ = engine.generate(prompt: prompt, count: count, sampling: r.sampling, onToken: take)
             }
             if cached == nil { cached = engine.reusedTokens }
         }, emit: emit)
         let promptMs = (firstAt ?? Date()).timeIntervalSince(t0) * 1e3
         return Outcome(finishReason: finish, promptTokens: r.prompt.count, completionTokens: made,
-                       cachedTokens: cached ?? 0, promptMs: promptMs, decodeMs: Date().timeIntervalSince(firstAt ?? Date()) * 1e3)
+                       cachedTokens: cached ?? 0, promptMs: promptMs, decodeMs: Date().timeIntervalSince(firstAt ?? Date()) * 1e3,
+                       tau: tau, fallbackSteps: fallbackSteps)
     }
 
     /// The reply's text from its tokens: `generate(prompt, count, onToken)` runs the model (the

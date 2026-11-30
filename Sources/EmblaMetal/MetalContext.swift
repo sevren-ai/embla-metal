@@ -78,6 +78,15 @@ public final class MetalContext: @unchecked Sendable {
     }
 }
 
+/// Refuses a pipeline that cannot run `threads` threads a threadgroup: a dispatch past
+/// `maxTotalThreadsPerThreadgroup` is dropped by Metal without an error (its outputs keep their old
+/// values), and the limit depends on the GPU and on the kernel's register use (its macros).
+func needThreads(_ p: MTLComputePipelineState, _ threads: Int, _ what: String) throws {
+    guard p.maxTotalThreadsPerThreadgroup >= threads else {
+        throw EngineError.unsupported("\(what): \(threads) threads a threadgroup, the GPU allows \(p.maxTotalThreadsPerThreadgroup)")
+    }
+}
+
 public enum EngineError: Error, CustomStringConvertible {
     case noMetal
     case badFile(String)

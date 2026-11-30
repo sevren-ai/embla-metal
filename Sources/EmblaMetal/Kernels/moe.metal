@@ -38,7 +38,11 @@ struct MoEWeights {
 #endif
 
 // The router's input is the MLP input mix, which every threadgroup computes (mix_input) and
-// threadgroup 0 writes to hm for moe_fused.
+// threadgroup 0 writes to hm for moe_fused. RMIX: the router reads a mix of its own, the column after
+// the MLP's (both are written to hm; the experts read the first).
+#ifndef RMIX
+#define RMIX 0
+#endif
 kernel void moe_router(
     device const uchar*  W       [[buffer(0)]],
     constant MoEWeights& mw      [[buffer(1)]],
@@ -60,11 +64,12 @@ kernel void moe_router(
     bfloat4 rw[16];
     device const bfloat4* wp = (device const bfloat4*)(W + mw.router) + row * (D / 4);
     for (int i = 0; i < 16; i++) rw[i] = wp[i * 32 + lane];
-    threadgroup bfloat xm[D];
-    threadgroup float red[RSG * 3 + 2];
-    mix_input<1, HAS_X, RSG * 32>(queries, m0, stats, col, xres, xm, hm, tg == 0, red, t, lane, sg);
+    constexpr int NQ = 1 + RMIX;
+    threadgroup bfloat xm[NQ * D];
+    threadgroup float red[RSG * (2 * NQ + 1) + 2 * NQ];
+    mix_input<NQ, HAS_X, RSG * 32>(queries, m0, stats, col, xres, xm, hm, tg == 0, red, t, lane, sg);
     float acc = 0.0f;
-    threadgroup const bfloat4* x4 = (threadgroup const bfloat4*)xm;
+    threadgroup const bfloat4* x4 = (threadgroup const bfloat4*)(xm + RMIX * D);
     for (int i = 0; i < 16; i++) acc += dot(float4(rw[i]), float4(x4[i * 32 + lane]));
     acc = simd_sum(acc);
     if (lane == 0) logits[row] = acc;

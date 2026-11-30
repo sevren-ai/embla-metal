@@ -132,8 +132,18 @@ public func runBench(_ args: [String]) throws {
         try runDet(Array(args[2...]))
     } else if args.count > 1, args[1] == "chain" {
         try runChain([])
+    } else if args.count > 3, args[1] == "dgemm" {
+        try runDGEMM(Array(args[2...]))
+    } else if args.count > 4, args[1] == "spec" {
+        try runSpec(Array(args[2...]))
+    } else if args.count > 4, args[1] == "draftcheck" {
+        try runDraftCheck(Array(args[2...]))
     } else if args.count > 2, args[1] == "e2e" {
         try runE2E(Array(args[2...]))
+    } else if args.count > 4, args[1] == "cachediff" {
+        try runCacheDiff(Array(args[2...]))
+    } else if args.count > 2, args[1] == "mem" {
+        try runMemory(Array(args[2...]))
     } else if args.count > 2, args[1] == "cache" {
         try runCache(Array(args[2...]))
     } else if args.count > 4, args[1] == "check" {

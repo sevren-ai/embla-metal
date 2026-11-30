@@ -9,7 +9,12 @@ import Foundation
 /// downloading and storage (an app can't write `~/.cache` inside its container) and hands
 /// `Engine(modelDirectory:)` a folder.
 public enum ModelStore {
-    public static let defaultRepo = "sevren-ai/Embla1-4bit"
+    /// The models `embla` knows, newest first: `download` fetches the newest, and `serve` runs the
+    /// newest one in the cache.
+    public static let repos = ["sevren-ai/Embla1-1-4bit", "sevren-ai/Embla1-4bit"]
+    public static var defaultRepo: String { repos[0] }
+    /// The newest known model in the cache, if any.
+    public static var newestDownloaded: String? { repos.first { resolve($0) != nil } }
     public static let required = ["config.json", "model.safetensors", "engram_table.safetensors", "tokenizer.json"]
 
     public static var hubCache: URL {

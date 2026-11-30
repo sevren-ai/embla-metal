@@ -60,4 +60,5 @@ func runE2E(_ args: [String]) throws {
     let mean = times.reduce(0, +) / Double(times.count)
     let sd = (times.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(max(1, times.count - 1))).squareRoot()
     print(String(format: "e2e %d+%d: %.1f ms (sd %.1f) over %d reps", p, decode, mean, sd, times.count))
+    printMemory("after e2e", engine)
 }

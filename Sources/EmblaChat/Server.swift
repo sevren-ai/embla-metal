@@ -56,7 +56,8 @@ public final class Server: @unchecked Sendable {
             c.json(200, ["status": "ok"])
         case ("GET", "/v1/models"):
             c.json(200, ["object": "list", "data": [["id": name, "object": "model", "created": 0, "owned_by": "sevren-ai",
-                                                       "context_length": model.engine.maxContext]]])
+                                                       "context_length": model.engine.maxContext,
+                                                       "speculative": model.drafter != nil]]])
         case ("POST", "/v1/chat/completions"), ("POST", "/chat/completions"):
             completion(req, c, chat: true)
         case ("POST", "/v1/completions"), ("POST", "/completions"):
@@ -127,10 +128,12 @@ public final class Server: @unchecked Sendable {
         let usageInStream = (body["stream_options"] as? [String: Any])?["include_usage"] as? Bool ?? false
         // a named tool_choice is one call to that tool
         let oneCall = body["parallel_tool_calls"] as? Bool == false || body["tool_choice"] is [String: Any]
+        // embla-metal's own field: speculative decoding with the server's drafter (greedy)
+        let speculative = body["speculative"] as? Bool ?? false
         let request = ChatModel.Request(prompt: prompt, maxTokens: max(1, min(asked ?? room, room)),
                                         sampling: Sampling(temperature: temperature, topP: topP, seed: seed),
                                         stop: stop.filter { !$0.isEmpty }, thinking: chat, tools: !tools.isEmpty,
-                                        forceCall: force)
+                                        forceCall: force, speculative: speculative)
         let id = (chat ? "chatcmpl-" : "cmpl-") + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24).lowercased()
         let created = Int(Date().timeIntervalSince1970)
         let object = chat ? "chat.completion" : "text_completion"
@@ -172,11 +175,13 @@ public final class Server: @unchecked Sendable {
             let usage: [String: Any] = ["prompt_tokens": out.promptTokens, "completion_tokens": out.completionTokens,
                                         "total_tokens": out.promptTokens + out.completionTokens,
                                         "prompt_tokens_details": ["cached_tokens": out.cachedTokens]]
-            let timings: [String: Any] = ["prompt_n": out.promptTokens - out.cachedTokens, "cache_n": out.cachedTokens,
+            var timings: [String: Any] = ["prompt_n": out.promptTokens - out.cachedTokens, "cache_n": out.cachedTokens,
                                           "prompt_ms": out.promptMs, "predicted_n": out.completionTokens, "predicted_ms": out.decodeMs]
-            log(String(format: "%@ %d prompt tokens, %d from the cache (%.0f ms), %d new (%.1f tok/s), %@%@", chat ? "chat" : "completion",
+            if let tau = out.tau { timings["speculative"] = true; timings["tau"] = tau; timings["fallback_steps"] = out.fallbackSteps }
+            log(String(format: "%@ %d prompt tokens, %d from the cache (%.0f ms), %d new (%.1f tok/s), %@%@%@", chat ? "chat" : "completion",
                        out.promptTokens, out.cachedTokens, out.promptMs, out.completionTokens,
                        Double(max(0, out.completionTokens - 1)) / max(1e-9, out.decodeMs / 1e3), finish,
+                       out.tau.map { String(format: ", speculative (tau %.2f)", $0) } ?? "",
                        c.isOpen ? "" : " (client left)"))
             if stream {
                 if !calls.isEmpty {

@@ -23,6 +23,10 @@
 #ifndef NPAD
 #define NPAD 8
 #endif
+#ifndef KSPLIT
+#define KSPLIT 1  // > 1 (plain, EPI 4, T <= NBM): threadgroup row y takes the y-th of KSPLIT ranges of K and adds
+                  // its f32 sums into Y atomically (Y zeroed first): KSPLIT times the threadgroups for few tokens
+#endif
 #ifndef MT
 #define MT 1      // token subtiles of NBM a threadgroup sharing each dequantized W tile (2 measured slower)
 #endif
@@ -78,7 +82,13 @@ kernel void gemm_nax(
     STEEL_PRAGMA_UNROLL
     for (int u = 0; u < MT; u++) c[u].clear();
 
-    for (int k0 = 0; k0 < K; k0 += NBK) {
+    int kbeg = 0, kend = K;
+#if KSPLIT > 1
+    kbeg = int(tg.y) * (K / KSPLIT);
+    kend = kbeg + K / KSPLIT;
+    m0 = 0;
+#endif
+    for (int k0 = kbeg; k0 < kend; k0 += NBK) {
         // X tile: MT x NBM tokens x 64, 8 values a thread a pass
         for (int i = int(t); i < MT * NBM * 8; i += NTH) {
             const int r = i / 8, cc = (i % 8) * 8;
@@ -135,6 +145,8 @@ kernel void gemm_nax(
         ((device float*)Y)[at] += bf(v);
 #elif EPI == 3
         ((device float*)Y)[at] = bf(v);
+#elif KSPLIT > 1
+        atomic_fetch_add_explicit((device atomic_float*)Y + at, v, memory_order_relaxed);
 #else
         ((device float*)Y)[at] = v;
 #endif

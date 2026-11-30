@@ -3,14 +3,29 @@
 //
 // N sources in `state` (bf16; NSRC slots a token), K queries from column `col` of `queries` (f32), HAS_X: merge with
 // the current block's partial sum x (f32), NORM: RMS-norm the mixes, APPEND: first write bf16(x)
-// to source N - 1 (a block was completed) and read it from there (then HAS_X is 0).
+// to source N - 1 (a block was completed) and read it from there (then HAS_X is 0). SBIAS: each
+// source's logit takes its offset sbias[n] (a looped block's and its b*'s, ModelConfig.loop). SAVEX
+// (with APPEND): also copy x (f32) to xsave (a looped block's sum, for its b*).
 
+#ifndef SBIAS
+#define SBIAS 0
+#endif
+#ifndef SAVEX
+#define SAVEX 0
+#endif
+
+// Dispatched with 1024 threads a threadgroup (one token): the compiler must fit them. Without the
+// attribute it may size the kernel for fewer (896 on an M1 Pro with Embla 1.1's final mix: 11 sources and
+// SBIAS), and Metal then drops the 1024-thread dispatch without an error.
+[[max_total_threads_per_threadgroup(1024)]]
 kernel void mix(
     device bfloat*       state   [[buffer(0)]],   // [tokens][NSRC][D]
     device const float*  queries [[buffer(1)]],
     device const float*  x       [[buffer(2)]],   // [tokens][D]
     device bfloat*       out     [[buffer(3)]],   // [tokens][NMIX][D]
     constant int&        col     [[buffer(4)]],
+    constant float*      sbias   [[buffer(5)]],   // SBIAS: [NSRC]
+    device float*        xsave   [[buffer(6)]],   // SAVEX: [tokens][D]
     uint tok  [[threadgroup_position_in_grid]],   // prefill: one threadgroup a token
     uint t    [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -21,22 +36,34 @@ kernel void mix(
     state += tok * NSRC * D;
     x += tok * D;
     out += tok * NMIX * D;
+#if SAVEX
+    xsave += tok * D;
+#endif
     threadgroup float buf[SG][NP];
     threadgroup float tot[NP];
 
     float v[N][E], xv[E], acc[NP];
+    float xr[E];   // as in prep: every load first, the stores after
+    for (int e = 0; e < E; e++) {
+        const int d = int(t) + e * TG;
+        xr[e] = APPEND ? x[d] : 0.0f;
+        for (int n = 0; n < N; n++) v[n][e] = APPEND && n == N - 1 ? bf(xr[e]) : float(state[n * D + d]);
+    }
+    if (APPEND) {
+        for (int e = 0; e < E; e++) {
+            const int d = int(t) + e * TG;
+            state[(N - 1) * D + d] = bfloat(v[N - 1][e]);
+#if SAVEX
+            xsave[d] = xr[e];
+#endif
+        }
+    }
     for (int p = 0; p < NP; p++) acc[p] = 0.0f;
     for (int e = 0; e < E; e++) {
         const int d = int(t) + e * TG;
         float q[K];
         for (int j = 0; j < K; j++) q[j] = queries[(col + j) * D + d];
         for (int n = 0; n < N; n++) {
-            if (APPEND && n == N - 1) {
-                v[n][e] = bf(x[d]);
-                state[n * D + d] = bfloat(v[n][e]);
-            } else {
-                v[n][e] = float(state[n * D + d]);
-            }
             acc[n * (K + 1)] += v[n][e] * v[n][e];
             for (int j = 0; j < K; j++) acc[n * (K + 1) + 1 + j] += q[j] * v[n][e];
         }
@@ -64,6 +91,9 @@ kernel void mix(
         for (int n = 0; n < N; n++) {
             const float rstd = precise::rsqrt(tot[n * (K + 1)] / D + EPS);
             lg[n] = tot[n * (K + 1) + 1 + j] * rstd;
+#if SBIAS
+            lg[n] += sbias[n];
+#endif
             mx = max(mx, lg[n]);
         }
         float se = 0.0f;
@@ -129,6 +159,8 @@ kernel void prep(
     device float4*       stats   [[buffer(4)]],
     constant int&        col0    [[buffer(5)]],
     device bfloat*       mixout  [[buffer(6)]],   // KOUT: the first KOUT columns' mixes, [KOUT][D]
+    constant float*      sbias   [[buffer(7)]],   // SBIAS: [NSRC]
+    device float*        xsave   [[buffer(8)]],   // SAVEX: [D]
     uint tg   [[threadgroup_position_in_grid]],
     uint t    [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -140,19 +172,30 @@ kernel void prep(
     threadgroup float tot[2 * N];
     const int col = col0 + int(tg);
     float v[N][E], acc[2 * N];
-    for (int p = 0; p < 2 * N; p++) acc[p] = 0.0f;
+    // the sources into registers first (x read once), the appended source and x's copy stored after
+    // (stores between the loads let the compiler re-read x later, which a later dispatch may have
+    // overwritten by then: the loop's first prep then left out the block it appends)
+    float xr[E];
     for (int e = 0; e < E; e++) {
         const int d = int(t) + e * TG;
-        const float q = queries[col * D + d];
+        xr[e] = APPEND ? x[d] : 0.0f;
+        for (int n = 0; n < N; n++) v[n][e] = APPEND && n == N - 1 ? bf(xr[e]) : float(state[n * D + d]);
+    }
+    for (int p = 0; p < 2 * N; p++) acc[p] = 0.0f;
+    for (int e = 0; e < E; e++) {
+        const float q = queries[col * D + int(t) + e * TG];
         for (int n = 0; n < N; n++) {
-            if (APPEND && n == N - 1) {
-                v[n][e] = bf(x[d]);
-                if (tg == 0) state[n * D + d] = bfloat(v[n][e]);
-            } else {
-                v[n][e] = float(state[n * D + d]);
-            }
             acc[2 * n] += v[n][e] * v[n][e];
             acc[2 * n + 1] += q * v[n][e];
+        }
+    }
+    if (APPEND && tg == 0) {
+        for (int e = 0; e < E; e++) {
+            const int d = int(t) + e * TG;
+            state[(N - 1) * D + d] = bfloat(v[N - 1][e]);
+#if SAVEX
+            xsave[d] = xr[e];
+#endif
         }
     }
     for (int p = 0; p < 2 * N; p++) {
@@ -169,6 +212,9 @@ kernel void prep(
     float lg[N], mx = NEG;
     for (int n = 0; n < N; n++) {
         lg[n] = tot[2 * n + 1] * precise::rsqrt(tot[2 * n] / D + EPS);
+#if SBIAS
+        lg[n] += sbias[n];
+#endif
         mx = max(mx, lg[n]);
     }
     float se = 0.0f;
@@ -206,3 +252,31 @@ kernel void prep(
     }
 #endif
 }
+
+// ---------------------------------------------------------------------------------------------
+// The loop's end (ModelConfig.loop): each of the NB looped blocks gets its second source
+// b* = bf16(x1 + alpha (x2 - x1)), x1 and x2 its first and second passes' sums (f32), into state slot
+// SLOT + NB + k. xs: [2 NB][ts][D], x1 of each block, then x2 of all but the last, whose x2 is x.
+// Grid (1, tokens), 256 threads.
+#ifdef NB
+kernel void loop_star(
+    device bfloat*       state [[buffer(0)]],   // [tokens][NSRC][D]
+    device const float*  xs    [[buffer(1)]],
+    device const float*  x     [[buffer(2)]],   // [tokens][D]
+    device const float*  alpha [[buffer(3)]],   // [D]
+    constant int&        ts    [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t   [[thread_index_in_threadgroup]])
+{
+    const int tok = int(tg.y);
+    for (int k = 0; k < NB; k++) {
+        device const float* x1 = xs + (size_t(k) * ts + tok) * D;
+        device const float* x2 = k + 1 < NB ? xs + (size_t(NB + k) * ts + tok) * D : x + size_t(tok) * D;
+        device bfloat* out = state + (size_t(tok) * NSRC + SLOT + NB + k) * D;
+        for (int d = int(t); d < D; d += 256) {
+            const float a = x1[d], dd = alpha[d] * (x2[d] - a);
+            out[d] = bfloat(a + dd);
+        }
+    }
+}
+#endif

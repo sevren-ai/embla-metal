@@ -6,8 +6,9 @@ import Foundation
 /// `Engine.check(_:)` says what they do not.
 public struct ModelConfig: Sendable, Equatable {
     public enum Attention: String, Sendable { case sliding = "sliding_attention", full = "full_attention", sparse = "sparse_attention" }
-    /// A layer's MLP: dense, or mixture of experts ("sparse" in the config).
-    public enum MLP: String, Sendable { case dense, moe = "sparse" }
+    /// A layer's MLP: dense, mixture of experts ("sparse" in the config), or none (the layer has
+    /// only its attention sub-layer).
+    public enum MLP: String, Sendable { case dense, moe = "sparse", none }
 
     public var hidden: Int
     public var layers: Int
@@ -36,6 +37,19 @@ public struct ModelConfig: Sendable, Equatable {
     /// Full layer -> the layer whose (normed, mixed) input its K/V project.
     public var kvSources: [Int: Int]
     public var engram: Engram
+    /// Full layers that project their own K/V from a mix of their own (`kv_mix_layers`), apart from
+    /// their query's input.
+    public var kvMixLayers: Set<Int>
+    /// MoE layers whose router reads a mix of its own (`moe_router_mix`, `moe_router_mix_layers`: the
+    /// first n MoE layers, 0 all of them); the experts read the MLP's mix.
+    public var routerMix: Bool, routerMixLayers: Int
+    /// A looped range of whole AttnRes blocks (`loop_layers`, [lo, hi)), run a second time after the
+    /// first pass completes them, with pseudo-queries and sliding K/V of its own: each looped block b
+    /// then has a second source b* = b + loop_alpha (b' - b), and every later mix weights b and b* with
+    /// logit offsets of their own (`loop_src_bias`).
+    public var loop: Range<Int>?
+    /// Looped layers whose second pass skips its MLP (`loop_mlp_skip_layers`).
+    public var loopMLPSkip: Set<Int>
 
     public struct Engram: Sendable, Equatable {
         /// The layer after whose MLP the engram's output becomes a source.
@@ -71,9 +85,40 @@ public struct ModelConfig: Sendable, Equatable {
 
     public func blockStart(_ i: Int) -> Bool { i % resBlock == 0 }
 
-    /// Sources before layer i's first sub-layer: the embedding; after the engram's layer, the engram;
-    /// and every completed block.
-    public func sources(_ i: Int) -> Int { 1 + (i > engram.layer ? 1 : 0) + i / resBlock }
+    /// Blocks the loop runs twice (0 without a loop).
+    public var loopBlocks: Int { loop.map { $0.count / resBlock } ?? 0 }
+
+    /// Sources before layer i's first sub-layer (first pass): the embedding; after the engram's layer,
+    /// the engram; every completed block; and after the loop, its blocks' second sources (b*).
+    /// The state's slots in order: the embedding, the engram, the blocks up to the loop's end, the
+    /// looped blocks' b*, then the later blocks.
+    public func sources(_ i: Int) -> Int {
+        1 + (i > engram.layer ? 1 : 0) + i / resBlock + (loop.map { i >= $0.upperBound ? loopBlocks : 0 } ?? 0)
+    }
+
+    /// Sources before looped layer j's second-pass sub-layer: every first-pass source up to the
+    /// loop's end, and the blocks the second pass has completed (a temporary slot each, where the b*
+    /// go once it ends).
+    public func loopSources(_ j: Int) -> Int {
+        guard let l = loop else { return 0 }
+        return sources(l.upperBound) - loopBlocks + (j - l.lowerBound) / resBlock
+    }
+
+    /// The state slot of the first looped block (its b* is `loopBlocks` slots later).
+    public var loopSlot: Int { loop.map { sources($0.lowerBound) } ?? 0 }
+
+    /// Whether layer i has an MLP sub-layer in its first pass, and in the loop's second.
+    public func hasMLP(_ i: Int) -> Bool { mlp[i] != .none }
+    public func loopHasMLP(_ j: Int) -> Bool { mlp[j] != .none && !loopMLPSkip.contains(j) }
+
+    /// Whether MoE layer i's router reads a mix of its own.
+    public func hasRouterMix(_ i: Int) -> Bool {
+        guard routerMix && mlp[i] == .moe else { return false }
+        return routerMixLayers == 0 || (0 ..< i).filter { mlp[$0] == .moe }.count < routerMixLayers
+    }
+
+    /// The mixes layer i's MLP input takes: its own, and its router's.
+    public func mlpMixes(_ i: Int) -> Int { hasMLP(i) ? (hasRouterMix(i) ? 2 : 1) : 0 }
 
     /// Sources of the final mix (the last block is the partial sum).
     public var finalSources: Int { sources(layers - 1) }
@@ -81,12 +126,12 @@ public struct ModelConfig: Sendable, Equatable {
     /// Source slots a token's state holds: the most any mix reads.
     public var sourceSlots: Int { finalSources }
 
-    /// The mixes layer i's attention input takes: its query's, and one for each later full layer
-    /// that projects its K/V from this layer's input.
-    public func attentionMixes(_ i: Int) -> Int { 1 + (bridges[i]?.count ?? 0) }
+    /// The mixes layer i's attention input takes: its query's, its own K/V mix's (`kv_mix_layers`),
+    /// and one for each later full layer that projects its K/V from this layer's input.
+    public func attentionMixes(_ i: Int) -> Int { 1 + (kvMixLayers.contains(i) ? 1 : 0) + (bridges[i]?.count ?? 0) }
 
     /// Mixes a token's mix output holds (the most any sub-layer takes).
-    public var mixSlots: Int { (0 ..< layers).map(attentionMixes).max() ?? 1 }
+    public var mixSlots: Int { (0 ..< layers).map { max(attentionMixes($0), mlpMixes($0)) }.max() ?? 1 }
 
     /// MoE layers, in order.
     public var moeLayers: [Int] { (0 ..< layers).filter { mlp[$0] == .moe } }
@@ -108,7 +153,8 @@ public struct ModelConfig: Sendable, Equatable {
         "shared_expert_intermediate_size", "intermediate_size", "rms_norm_eps", "final_logit_softcapping",
         "rope_parameters", "layer_types", "mlp_layer_types", "kv_sources", "engram_layer", "engram_conv", "engram_heads",
         "engram_head_dim", "engram_page_heads", "engram_pages", "engram_page_bytes", "engram_orders", "engram_table",
-        "engram_hash", "use_qk_norm", "attn_res_weights",
+        "engram_hash", "use_qk_norm", "attn_res_weights", "kv_mix_layers", "moe_router_mix", "moe_router_mix_layers",
+        "loop_layers", "loop_passes", "loop_pass_form", "loop_mlp_skip_layers",
         // bookkeeping: no effect on the forward the engine runs
         "architectures", "model_type", "dtype", "torch_dtype", "bos_token_id", "eos_token_id", "pad_token_id",
         "initializer_range", "engram_init_std", "max_position_embeddings", "tie_word_embeddings", "transformers_version",
@@ -168,6 +214,18 @@ public struct ModelConfig: Sendable, Equatable {
         engram = Engram(layer: try int("engram_layer"), conv: try int("engram_conv"), heads: try int("engram_heads"),
                         headDim: try int("engram_head_dim"), pageHeads: try int("engram_page_heads"),
                         pages: try int("engram_pages"), pageBytes: try int("engram_page_bytes"), orders: orders.map(\.intValue))
+        func ints(_ key: String) throws -> [Int] {
+            guard let v = c[key], !(v is NSNull) else { return [] }
+            guard let a = v as? [NSNumber] else { throw bad(key) }
+            return a.map(\.intValue)
+        }
+        kvMixLayers = Set(try ints("kv_mix_layers"))
+        routerMix = c["moe_router_mix"] as? Bool ?? false
+        routerMixLayers = (c["moe_router_mix_layers"] as? NSNumber)?.intValue ?? 0
+        let lp = try ints("loop_layers")
+        guard lp.isEmpty || (lp.count == 2 && lp[0] < lp[1]) else { throw bad("loop_layers") }
+        loop = lp.isEmpty ? nil : lp[0] ..< lp[1]
+        loopMLPSkip = Set(try ints("loop_mlp_skip_layers"))
 
         var unknown: [String] = []
         for k in c.keys where !Self.known.contains(k) { unknown.append(k) }
@@ -176,6 +234,9 @@ public struct ModelConfig: Sendable, Equatable {
         if let w = c["attn_res_weights"] as? String, w != "softmax" { unknown.append("attn_res_weights") }
         if let t = c["engram_table"] as? String, t != "sparse" { unknown.append("engram_table") }
         if let h = c["engram_hash"] as? String, h != "page" { unknown.append("engram_hash") }
+        // the loop as this parser describes it: two passes, the second a full one (attention and MLP)
+        if let n = c["loop_passes"] as? NSNumber, n.intValue != (lp.isEmpty ? 1 : 2) { unknown.append("loop_passes") }
+        if let f = c["loop_pass_form"] as? String, f != "full" { unknown.append("loop_pass_form") }
         unknownOptions = unknown.sorted()
 
         guard attention.count == layers else { throw bad("layer_types (\(attention.count) for \(layers) layers)") }

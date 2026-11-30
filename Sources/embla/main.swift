@@ -8,10 +8,12 @@ let usage = """
 usage:
   embla download [repo]       fetch a model into the Hugging Face cache (default \(ModelStore.defaultRepo))
   embla serve [options]       an OpenAI-compatible server, with a chat page at /
-      --model <repo or dir>   default \(ModelStore.defaultRepo), from the cache
+      --model <repo or dir>   default the newest downloaded of \(ModelStore.repos.joined(separator: ", "))
       --host <addr>           default 127.0.0.1 (this Mac only)
       --port <n>              default 8080
       --context <tokens>      longest conversation, default 32768
+      --drafter <file>        Embla 1.1's DFlash drafter (drafter.safetensors) for speculative decoding:
+                              the chat page gets a toggle (on a Mac it is about as fast as plain decoding)
       --open                  open the chat page in the browser
 """
 
@@ -33,21 +35,23 @@ case "download":
     let repo = args.count > 1 ? args[1] : ModelStore.defaultRepo
     do {
         let dir = try ModelStore.download(repo)
-        print("ready: \(dir.path)\nnow: swift run -c release embla serve --open")
+        let model = repo == ModelStore.newestDownloaded ? "" : " --model \(repo)"
+        print("ready: \(dir.path)\nnow: swift run -c release embla serve\(model) --open")
     } catch { fail("download failed: \(error)") }
 case "serve":
     args.removeFirst()
-    let model = option("--model") ?? ModelStore.defaultRepo
+    let model = option("--model") ?? ModelStore.newestDownloaded ?? ModelStore.defaultRepo
     let host = option("--host") ?? "127.0.0.1"
     let port = Int(option("--port") ?? "8080") ?? 8080
     let context = Int(option("--context") ?? "32768") ?? 32768
     let open = flag("--open")
+    let drafter = option("--drafter")
     if !args.isEmpty { fail("unknown arguments: \(args.joined(separator: " "))\n\(usage)") }
     guard let dir = ModelStore.resolve(model) else {
         fail("no model at \(model): run `swift run -c release embla download` first (or pass --model <dir>)")
     }
     do {
-        try serve(modelDirectory: dir, name: model, host: host, port: port, context: context, open: open)
+        try serve(modelDirectory: dir, name: model, host: host, port: port, context: context, open: open, drafter: drafter)
     } catch { fail("\(error)") }
 case "check-tokenizer":
     // development: `embla check-tokenizer <model dir> <cases.json>`, a JSON list of strings
@@ -79,10 +83,14 @@ func fail(_ message: String) -> Never {
 
 run()
 
-func serve(modelDirectory: URL, name: String, host: String, port: Int, context: Int, open: Bool) throws {
+func serve(modelDirectory: URL, name: String, host: String, port: Int, context: Int, open: Bool, drafter: String?) throws {
     print("loading \(modelDirectory.path)")
     let t0 = Date()
     let model = try ChatModel(directory: modelDirectory, context: context)
+    if let url = drafter.map({ URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }) {
+        try model.loadDrafter(url)
+        print("drafter: \(url.path) (speculative decoding available)")
+    }
     print(String(format: "ready in %.1f s, on %@ (context %d tokens)", Date().timeIntervalSince(t0), model.engine.ctx.device.name, context))
     let server = try Server(model: model, name: String(name.split(separator: "/").last ?? Substring(name)), host: host, port: port)
     let shown = host == "0.0.0.0" || host == "::" ? "localhost" : host

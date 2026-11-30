@@ -99,17 +99,26 @@ public final class Engine: @unchecked Sendable {
     struct Mix {
         let pipeline: MTLComputePipelineState
         let col: Int32, k: Int
+        /// The sources' logit offsets apply (srcBias).
+        var bias = false
     }
 
     struct Layer {
         let i: Int
+        /// 0, or 1 for a looped layer's second pass (`ModelConfig.loop`).
+        let pass: Int
         let kind: ModelConfig.Attention
         /// The q/k/v GEMV, which computes its input mixes (columns attnCol ..) itself, and the router
-        /// (or layer 0's c_fc), which computes its own (mlpCol).
-        let qkvPipe: MTLComputePipelineState, mlpPipe: MTLComputePipelineState
-        let attnCol: Int32, attnK: Int, mlpCol: Int32
+        /// (or layer 0's c_fc), which computes its own (mlpCol); nil for a layer without an MLP.
+        let qkvPipe: MTLComputePipelineState, mlpPipe: MTLComputePipelineState?
+        let attnCol: Int32, attnK: Int, mlpCol: Int32, mlpK: Int
         /// When the sources change before this layer: prep's pipeline and its columns.
-        let prep: (pipe: MTLComputePipelineState, col: Int32, count: Int)?
+        let prep: Prep?
+        /// Before prep: the looped blocks' second sources b* (the loop's end).
+        var loopEnd = false
+        /// The sources before this pass, and how a block start changes them (as `prep` makes them;
+        /// the batched prefill's mixes do the same): append x, copy x to that loopX row, offsets.
+        var sources = 0, append = false, save = -1, bias = false
         let qkv: [Seg], oproj: [Seg], oFirst: Bool
         let qGain: Int, kGain: Int, nGains: Int32
         let kvJobs: [KVJob]
@@ -123,15 +132,25 @@ public final class Engine: @unchecked Sendable {
         var reduce: (pipe: MTLComputePipelineState, col: Int32)? = nil
     }
 
+    /// The step's sub-layer passes in order: layers 0 ..< loop end, the loop's second pass, the rest.
     var layers: [Layer] = []
     var engramMix: Mix!, finalMix: Mix!
+    /// The loop (`ModelConfig.loop`): the first and second passes' sums of its blocks (f32, [2 blocks][D]:
+    /// x1 of each block, then x2 of all but the last, which is x at the loop's end), loop_alpha (f32),
+    /// the logit offset of each source slot (f32 [NSRC]: zero but the looped blocks' and their b*'s),
+    /// and the kernel that makes the b*.
+    var loopX: MTLBuffer?, loopAlpha: MTLBuffer?, srcBias: MTLBuffer?
+    var pLoopStar: MTLComputePipelineState?
     var engramSegs: [Seg] = [], lmHead: [Seg] = []
     var wte: (UInt64, UInt64, UInt64) = (0, 0, 0)
     var convWeight = 0
 
     let gemvPipes: [MTLComputePipelineState]
-    var prep0: (pipe: MTLComputePipelineState, col: Int32, count: Int)!
-    var prep1: (pipe: MTLComputePipelineState, col: Int32, count: Int)!
+    /// A prep dispatch: its pipeline, its first column and their count, and (save >= 0) the loopX row
+    /// it also copies x to.
+    typealias Prep = (pipe: MTLComputePipelineState, col: Int32, count: Int, save: Int)
+    var prep0: Prep!
+    var prep1: Prep!
     let pSliding, pKV, pFull, pFullScores, pSparse, pSparseSel, pSparseShort, pSelect: MTLComputePipelineState
     var reduceTGs: Int { config.hidden * reduceGroups / 256 }
     let dots: MTLBuffer
@@ -227,7 +246,17 @@ public final class Engine: @unchecked Sendable {
              && e.pages == t.pages && e.pageBytes == 4096 && e.orders.map(UInt64.init) == t.orders,
              "engram (layer \(e.layer), \(e.heads) heads, \(e.pages) pages, orders \(e.orders)): EngramTable reads one layout, after layer 0")
         need(c.mlp.first == .dense, "layer 0's MLP \(c.mlp.first.map(\.rawValue) ?? "-") (the step's first command buffer runs a dense one)")
-        for i in 1 ..< c.layers where c.mlp[i] != .moe { need(false, "layer \(i)'s MLP \(c.mlp[i].rawValue) (only layer 0 is dense)") }
+        for i in 1 ..< c.layers where c.mlp[i] == .dense { need(false, "layer \(i)'s MLP dense (only layer 0 is dense)") }
+        for i in c.kvMixLayers {
+            need(i < c.layers && c.attention[i] == .full && c.kvSources[i] == i, "kv_mix_layers \(i): not a full layer that is its own K/V source")
+        }
+        if let l = c.loop {
+            need(l.lowerBound > c.engram.layer && l.lowerBound % c.resBlock == 0 && l.upperBound % c.resBlock == 0,
+                 "loop_layers \(l): whole AttnRes blocks after the engram's layer")
+            need(l.upperBound <= c.prefillLayers, "loop_layers \(l): past the prefill half (num_prefill_layers \(c.prefillLayers))")
+            need(l.allSatisfy { c.attention[$0] == .sliding }, "loop_layers \(l): only sliding layers are looped")
+        }
+        need(c.loop == nil ? c.loopMLPSkip.isEmpty : c.loopMLPSkip.isSubset(of: Set(c.loop!)), "loop_mlp_skip_layers outside loop_layers")
         need(c.attention.first == .sliding, "layer 0's attention \(c.attention.first.map(\.rawValue) ?? "-")")
         for i in 0 ..< c.layers where c.attention[i] == .sparse { need(c.blockFull(i) != nil, "sparse layer \(i) has no full layer before it") }
         let full = Set((0 ..< c.layers).filter { c.attention[$0] == .full })
@@ -240,7 +269,7 @@ public final class Engine: @unchecked Sendable {
         // the q/k/v rows of a layer, and the K/V of the full layers it bridges to, fit the 4096-wide qkv row
         for i in 0 ..< c.layers {
             let rows = c.heads * c.headDim + (c.attention[i] == .sliding ? 2 * c.slidingKVHeads * c.headDim
-                : c.kvSources[i] == i ? 2 * c.kvHeads * c.headDim * c.attentionMixes(i) : 0)
+                : c.kvSources[i] == i ? 2 * c.kvHeads * c.headDim * (1 + (c.bridges[i]?.count ?? 0)) : 0)
             need(rows <= qkvWidth, "layer \(i)'s q/k/v rows \(rows) (at most \(qkvWidth))")
         }
         if !no.isEmpty { throw EngineError.unsupported(no.joined(separator: "; ")) }
@@ -281,6 +310,9 @@ public final class Engine: @unchecked Sendable {
         pGate = try ctx.pipeline("engram_gate", source: misc)
         pArgmax = try ctx.pipeline("argmax", source: misc)
         pSample = try ctx.pipeline("sample", source: misc)
+        for (p, what) in [(pSelect, "select_keys"), (pGate, "engram_gate"), (pArgmax, "argmax"), (pSample, "sample")] {
+            try needThreads(p, 1024, what)
+        }
         pCopy = try ctx.pipeline("copy16", source: misc)
 
         // activations
@@ -326,9 +358,17 @@ public final class Engine: @unchecked Sendable {
             fullOffset[i] = (cacheBytes, cacheBytes + n)
             cacheBytes += 2 * n
         }
+        // the loop's second pass: a ring of its own for each looped (sliding) layer, after the others
+        var loopOffset: [Int: (Int, Int)] = [:]
+        for j in c.loop ?? 0 ..< 0 {
+            let n = c.slidingKVHeads * Self.ring * hd * 2
+            loopOffset[j] = (cacheBytes, cacheBytes + n)
+            cacheBytes += 2 * n
+        }
         cache = dev.makeBuffer(length: cacheBytes, options: .storageModePrivate)!
-        slidingRegions = slidingOffset.sorted { $0.key < $1.key }.map(\.value)
+        slidingRegions = slidingOffset.sorted { $0.key < $1.key }.map(\.value) + loopOffset.sorted { $0.key < $1.key }.map(\.value)
         fullRegions = fullOffset.sorted { $0.key < $1.key }.map(\.value)
+        (slidingCache, fullCache, loopCache) = (slidingOffset, fullOffset, loopOffset)
 
         // neuron-major down projections, built on the GPU: a slot for each MoE layer, on Macs and on
         // iPhones with more than 8 GB (a decode step binds them beside the weights)
@@ -348,7 +388,7 @@ public final class Engine: @unchecked Sendable {
         pFused = try ctx.pipeline("moe_fused", source: moe, macros: fused.merging(["PART": Self.sharedBeside ? 1 : 0]) { a, _ in a })
         pShared = try ctx.pipeline("moe_fused", source: moe, macros: fused.merging(["PART": 2]) { a, _ in a })
 
-        try buildPlans(slidingOffset: slidingOffset, fullOffset: fullOffset, perLayer: perLayer)
+        try buildPlans(slidingOffset: slidingOffset, fullOffset: fullOffset, loopOffset: loopOffset, perLayer: perLayer)
         try buildNeuronMajor(source: misc)
         if ProcessInfo.processInfo.environment["EMBLA_VERBOSE"] != nil {
             print("decode: MoE down projections \(nm != nil ? "neuron-major" : "as published")")
@@ -375,10 +415,17 @@ public final class Engine: @unchecked Sendable {
     /// Reuse cached keys and values for the start of a prompt (on by default; EMBLA_PREFIX_CACHE=0
     /// turns it off). See `generate`.
     public var prefixCaching = ProcessInfo.processInfo.environment["EMBLA_PREFIX_CACHE"] != "0"
+    /// Speculative decoding's verification costs: GPU seconds of a chunk of T tokens (index T, 1 ... 8), measured
+    /// once on this device (`calibrateVerify`), and the seconds a scheduled block adds on top (the wait while the rest
+    /// of its chunk is encoded after the draft), a running estimate.
+    public internal(set) var verifyCost: [Double] = []
+    /// The calibration's tables (chunk lengths 1 ... 8) by kernel choice.
+    public internal(set) var verifyTables: [String: [Double]] = [:]
+    var verifyOverhead = 0.0
     /// The tokens whose keys and values are in the live caches, positions 0 ..< `position`.
     public var cachedTokens: [Int] { Array(known.prefix(position)) }
     /// Prompt tokens the last `generate` took from the cache instead of computing them.
-    public private(set) var reusedTokens = 0
+    public internal(set) var reusedTokens = 0
 
     /// Earlier sequences' keys and values (`PrefixCache`), beside the live caches.
     let prefixStore = PrefixCache(limit: (Int(ProcessInfo.processInfo.environment["EMBLA_CACHE_MB"] ?? "") ?? 512) << 20)
@@ -400,6 +447,24 @@ public final class Engine: @unchecked Sendable {
 
     /// The byte offsets of the sliding and full layers' caches in `cache`, k then v, by layer.
     var slidingRegions: [(Int, Int)] = [], fullRegions: [(Int, Int)] = []
+    /// The same regions by layer: a sliding layer's ring, a full layer's cache, a looped layer's second-pass ring.
+    var slidingCache: [Int: (Int, Int)] = [:], fullCache: [Int: (Int, Int)] = [:], loopCache: [Int: (Int, Int)] = [:]
+
+    /// The cache a drafter source names (the drafter config's target sources): `full:<l>` the full-attention cache of
+    /// l's K/V source (`kv_sources`: what training captured for l, its owner's own K/V, not a bridged layer's), `swa:<l>`
+    /// sliding layer l's ring, `swa:<l>.2` the loop's second-pass ring of l. (k, v) byte offsets into `cache`.
+    public func cacheRegion(_ source: String) -> (k: Int, v: Int, full: Bool)? {
+        let parts = source.split(separator: ":")
+        guard parts.count == 2 else { return nil }
+        let rest = parts[1].split(separator: ".")
+        guard let l = Int(rest[0]) else { return nil }
+        if parts[0] == "full" {
+            return fullCache[config.kvSources[l] ?? l].map { ($0.0, $0.1, true) }
+        }
+        guard parts[0] == "swa" else { return nil }
+        let r = rest.count > 1 && rest[1] == "2" ? loopCache[l] : slidingCache[l]
+        return r.map { ($0.0, $0.1, false) }
+    }
     /// The first position whose sliding-layer rows and engram conv inputs in the rings are this
     /// sequence's: 0, or a restored checkpoint's first position (the slots before it hold another
     /// sequence's).
@@ -448,28 +513,70 @@ public final class Engine: @unchecked Sendable {
         return Seg(w: UInt64(w.offset), s: UInt64(s.offset), b: UInt64(b.offset), end: UInt32(end), x: UInt32(x), y: UInt32(y))
     }
 
-    private func mix(n: Int, k: Int, hasX: Bool, norm: Bool, append: Bool, col: Int) throws -> Mix {
+    private func mix(n: Int, k: Int, hasX: Bool, norm: Bool, append: Bool, col: Int, bias: Bool = false) throws -> Mix {
         let p = try ctx.pipeline("mix", source: kernel("mix"), macros: [
-            "N": n, "K": k, "HAS_X": hasX ? 1 : 0, "NORM": norm ? 1 : 0, "APPEND": append ? 1 : 0,
+            "N": n, "K": k, "HAS_X": hasX ? 1 : 0, "NORM": norm ? 1 : 0, "APPEND": append ? 1 : 0, "SBIAS": bias ? 1 : 0,
         ])
-        return Mix(pipeline: p, col: Int32(col), k: k)
+        try needThreads(p, 1024, "mix (N \(n), K \(k))")
+        return Mix(pipeline: p, col: Int32(col), k: k, bias: bias)
     }
 
-    /// prep for the columns cols, over n sources (the last one appended from x with `append`).
-    private func prep(n: Int, append: Bool, cols: Range<Int>, kout: Int = 0) throws -> (pipe: MTLComputePipelineState, col: Int32, count: Int) {
+    /// prep for the columns cols, over n sources (the last one appended from x with `append`); `save`:
+    /// also copy x to that row of loopX; `bias`: the sources' logit offsets (srcBias).
+    private func prep(n: Int, append: Bool, cols: Range<Int>, kout: Int = 0, save: Int = -1, bias: Bool = false) throws -> Prep {
         let p = try ctx.pipeline("prep", source: kernel("mix"), macros: [
             "N": n, "K": 1, "HAS_X": 0, "NORM": 0, "APPEND": append ? 1 : 0, "KOUT": kout,
+            "SAVEX": save >= 0 ? 1 : 0, "SBIAS": bias ? 1 : 0,
         ])
-        return (p, Int32(cols.lowerBound), cols.count)
+        return (p, Int32(cols.lowerBound), cols.count, save)
     }
 
     var queryNames: [String] = []
 
-    /// AttnRes pseudo-query columns: each layer's attention query, the K/V queries of the full layers it
-    /// bridges to and its MLP query, then the engram's and the final mix's.
-    static func queryColumns(_ c: ModelConfig) -> Int {
-        (0 ..< c.layers).reduce(2) { $0 + c.attentionMixes($1) + 1 }
+    /// One sub-layer pass of the step: layer i, in the first pass or the loop's second.
+    struct Pass: Hashable { let i: Int, pass: Int }
+
+    /// The step's passes in order: the first pass up to the loop's end, the loop's second pass, then
+    /// the rest of the first.
+    static func passes(_ c: ModelConfig) -> [Pass] {
+        guard let l = c.loop else { return (0 ..< c.layers).map { Pass(i: $0, pass: 0) } }
+        return (0 ..< l.upperBound).map { Pass(i: $0, pass: 0) } + l.map { Pass(i: $0, pass: 1) }
+            + (l.upperBound ..< c.layers).map { Pass(i: $0, pass: 0) }
     }
+
+    /// The AttnRes pseudo-queries in column order: each layer's attention query, its own K/V mix's,
+    /// the K/V queries of the full layers it bridges to, its MLP's and its router's; the engram's and
+    /// the final mix's; then the loop's second pass (each looped layer's attention, MLP and router
+    /// queries). With each pass's columns (attention, then MLP: one range).
+    static func queryLayout(_ c: ModelConfig) -> (names: [String], attn: [Pass: Int], mlp: [Pass: Int], cols: [Pass: Range<Int>], engram: Int, final: Int) {
+        var names: [String] = [], attn: [Pass: Int] = [:], mlp: [Pass: Int] = [:], cols: [Pass: Range<Int>] = [:]
+        func layer(_ i: Int, _ pass: Int) {
+            let p = "transformer.h.\(i).", key = Pass(i: i, pass: pass), first = names.count
+            attn[key] = names.count
+            if pass == 0 {
+                names.append(p + "attn_res_query")
+                if c.kvMixLayers.contains(i) { names.append(p + "kv_res_query") }
+                for j in c.bridges[i] ?? [] { names.append("transformer.h.\(j).kv_res_query") }
+            } else {
+                names.append(p + "loop_attn_res_query")
+            }
+            if pass == 0 ? c.hasMLP(i) : c.loopHasMLP(i) {
+                mlp[key] = names.count
+                names.append(p + (pass == 0 ? "" : "loop_") + "mlp_res_query")
+                if c.hasRouterMix(i) { names.append(p + (pass == 0 ? "" : "loop_") + "router_res_query") }
+            }
+            cols[key] = first ..< names.count
+        }
+        for i in 0 ..< c.layers { layer(i, 0) }
+        let engram = names.count
+        names.append("engram_res_query")
+        let final = names.count
+        names.append("final_res_query")
+        for j in c.loop ?? 0 ..< 0 { layer(j, 1) }
+        return (names, attn, mlp, cols, engram, final)
+    }
+
+    static func queryColumns(_ c: ModelConfig) -> Int { queryLayout(c).names.count }
 
     /// Slices of 64 rows of a token's MoE (the routed experts' and the shared expert's), a threadgroup each.
     static func moeSlices(_ c: ModelConfig) -> Int { (c.expertsPerToken * c.expertDim + c.sharedDim) / 64 }
@@ -482,59 +589,63 @@ public final class Engine: @unchecked Sendable {
         return e * d * f / 2 + 2 * e * (f / 64) * d * 2 + d * s / 2 + 2 * (s / 64) * d * 2
     }
 
-    /// Whether layer i's q/k/v GEMV reads its input mixes premixed in hs: written by its block's prep
-    /// (at a block start), or by the MoE reduce of the layer before (not after the engram, whose prep
-    /// does not write them).
-    func premixed(_ i: Int) -> Bool {
-        premix && i > 0 && (config.blockStart(i) || (config.mlp[i - 1] == .moe && i - 1 != config.engram.layer))
-    }
-
-    private func buildPlans(slidingOffset: [Int: (Int, Int)], fullOffset: [Int: (Int, Int)], perLayer: Int) throws {
+    private func buildPlans(slidingOffset: [Int: (Int, Int)], fullOffset: [Int: (Int, Int)], loopOffset: [Int: (Int, Int)], perLayer: Int) throws {
         let c = config, d = c.hidden, hd = c.headDim
-        // pseudo-query columns, in the reference's order; layerCols[i]: layer i's
-        var cols: [String: Int] = [:]
-        var layerCols: [Range<Int>] = []
-        for i in 0 ..< c.layers {
-            let first = queryNames.count
-            cols["attn\(i)"] = queryNames.count
-            queryNames.append("transformer.h.\(i).attn_res_query")
-            for j in c.bridges[i] ?? [] { queryNames.append("transformer.h.\(j).kv_res_query") }
-            cols["mlp\(i)"] = queryNames.count
-            queryNames.append("transformer.h.\(i).mlp_res_query")
-            layerCols.append(first ..< queryNames.count)
-        }
-        cols["engram"] = queryNames.count
-        queryNames.append("engram_res_query")
-        cols["final"] = queryNames.count
-        queryNames.append("final_res_query")
-        precondition(queryNames.count == Self.queryColumns(c))
-        /// The columns from layer i's to the end of its AttnRes block: what a prep at i computes.
-        func blockColumns(from i: Int) -> Range<Int> {
-            let last = min(c.layers, (i / c.resBlock + 1) * c.resBlock) - 1
-            return layerCols[i].lowerBound ..< layerCols[last].upperBound
+        let q = Self.queryLayout(c)
+        queryNames = q.names
+        let seq = Self.passes(c)
+        /// The columns from pass k's to the end of its AttnRes block in the same pass: what a prep there computes.
+        func blockColumns(from k: Int) -> Range<Int> {
+            let p = seq[k]
+            let last = min(c.layers, (p.i / c.resBlock + 1) * c.resBlock) - 1
+            return q.cols[p]!.lowerBound ..< q.cols[Pass(i: last, pass: p.pass)]!.upperBound
         }
         let moeSlot = Dictionary(uniqueKeysWithValues: c.moeLayers.enumerated().map { ($1, $0) })
         let gemvSource = try Self.kernelSource("gemv"), moeSource = try Self.kernelSource("moe")
         let qRows = c.heads * hd, kvRows = c.kvHeads * hd, slidingKVRows = c.slidingKVHeads * hd
+        let loopEnd = c.loop?.upperBound ?? -1, nb = c.loopBlocks
 
-        for i in 0 ..< c.layers {
-            let kind = c.attention[i], p = "transformer.h.\(i)."
+        for (k, P) in seq.enumerated() {
+            let i = P.i, kind = c.attention[i], p = "transformer.h.\(i)."
             let blockStart = c.blockStart(i)
-            let n = c.sources(i)
-            let bridged = c.bridges[i] ?? []
-            let attnK = c.attentionMixes(i)
-            let premixed = premixed(i)
+            let second = P.pass == 1
+            let n = second ? c.loopSources(i) : c.sources(i)
+            let bridged = second ? [] : c.bridges[i] ?? []
+            let kvMix = !second && c.kvMixLayers.contains(i)
+            let attnK = second ? 1 : c.attentionMixes(i)
+            let hasMLP = second ? c.loopHasMLP(i) : c.hasMLP(i)
+            let mlpK = hasMLP ? (c.hasRouterMix(i) ? 2 : 1) : 0
+            // premixed: its block's prep, or the MoE reduce of the pass before it (not the engram's
+            // layer, whose prep does not write them), writes its attention mixes
+            let prev = k > 0 ? layers[k - 1] : nil
+            let premixed = premix && k > 0 && (blockStart || (prev!.moe != nil && prev!.i != c.engram.layer))
             let qkvPipe = premixed
                 ? try ctx.pipeline("gemv", source: gemvSource, macros: ["EPI": 0, "ROWS": Self.gemvRows])
                 : try ctx.pipeline("gemv", source: gemvSource, macros: [
                     "EPI": 0, "MIX": 1, "K": attnK, "HAS_X": blockStart ? 0 : 1, "ROWS": Self.mixRows])
-            let mlpPipe = c.mlp[i] == .dense
+            let mlpPipe: MTLComputePipelineState? = !hasMLP ? nil : c.mlp[i] == .dense
                 ? try ctx.pipeline("gemv", source: gemvSource, macros: ["EPI": 1, "MIX": 1, "K": 1, "HAS_X": 1, "ROWS": Self.mixRows])
-                : try ctx.pipeline("moe_router", source: moeSource, macros: ["HAS_X": 1, "RSG": routerRows])
-            // sources change at each block start (a completed block is appended), and after the
-            // engram (prep1, encoded after the engram gate)
-            let blockPrep = blockStart && i > 0
-                ? try prep(n: n, append: true, cols: blockColumns(from: i), kout: premixed ? attnK : 0) : nil
+                : try ctx.pipeline("moe_router", source: moeSource, macros: ["HAS_X": 1, "RSG": routerRows, "RMIX": mlpK == 2 ? 1 : 0])
+            // the sources change at each block start: a completed block is appended (in the first
+            // pass up to the loop's end, and in the second pass), or (the loop's end) the b* were
+            // written before; after the engram they change again (prep1, encoded after its gate).
+            // The looped blocks' first and second sums are kept (f32) for the b*.
+            var blockPrep: Prep? = nil
+            var append = false, save = -1
+            let bias = !second && loopEnd >= 0 && i >= loopEnd
+            if blockStart && i > 0 {
+                if let l = c.loop, !second, i == l.upperBound {
+                    append = false
+                } else if let l = c.loop, second {
+                    // at the loop's start: the first pass's last looped block (x1), else the second pass's last (x2)
+                    append = true
+                    save = i == l.lowerBound ? nb - 1 : nb + (i - l.lowerBound) / c.resBlock - 1
+                } else {
+                    append = true
+                    if let l = c.loop, i > l.lowerBound && i < l.upperBound { save = (i - l.lowerBound) / c.resBlock - 1 }
+                }
+                blockPrep = try prep(n: n, append: append, cols: blockColumns(from: k), kout: premixed ? attnK : 0, save: save, bias: bias)
+            }
 
             var end = 0
             var qkvSegs = [try seg(p + "attn.c_q", end: &end, x: 0, y: 0)]
@@ -544,15 +655,16 @@ public final class Engine: @unchecked Sendable {
             case .sliding:
                 qkvSegs.append(try seg(p + "attn.c_k", end: &end, x: 0, y: qRows))
                 qkvSegs.append(try seg(p + "attn.c_v", end: &end, x: 0, y: qRows + slidingKVRows))
-                (kOff, vOff) = slidingOffset[i]!
+                (kOff, vOff) = second ? loopOffset[i]! : slidingOffset[i]!
             case .full:
                 if c.kvSources[i] == i {
-                    // its own K/V from its input (mix 0), then each bridged layer's from its mix m
+                    // its own K/V from its input (mix 0) or its own K/V mix (mix 1), then each bridged
+                    // layer's from the mixes after
                     for (m, j) in ([i] + bridged).enumerated() {
-                        let pj = "transformer.h.\(j)."
+                        let pj = "transformer.h.\(j).", mx = m + (kvMix ? 1 : 0)
                         let ky = qRows + 2 * kvRows * m
-                        qkvSegs.append(try seg(pj + "attn.c_k", end: &end, x: m * d, y: ky))
-                        qkvSegs.append(try seg(pj + "attn.c_v", end: &end, x: m * d, y: ky + kvRows))
+                        qkvSegs.append(try seg(pj + "attn.c_k", end: &end, x: mx * d, y: ky))
+                        qkvSegs.append(try seg(pj + "attn.c_v", end: &end, x: mx * d, y: ky + kvRows))
                         let (kc, vc) = fullOffset[j]!
                         jobs.append(KVJob(k: UInt32(ky), v: UInt32(ky + kvRows), kc: UInt32(Self.kv8 ? kc : kc / 2), vc: UInt32(Self.kv8 ? vc : vc / 2)))
                     }
@@ -566,7 +678,7 @@ public final class Engine: @unchecked Sendable {
 
             var dense: ([Seg], [Seg])? = nil
             var moe: MoEWeights? = nil
-            switch c.mlp[i] {
+            switch hasMLP ? c.mlp[i] : .none {
             case .dense:
                 var e1 = 0, e2 = 0
                 dense = ([try seg(p + "mlp.c_fc", end: &e1, x: 0, y: 0)], [try seg(p + "mlp.c_proj", end: &e2, x: 0, y: 0)])
@@ -584,33 +696,35 @@ public final class Engine: @unchecked Sendable {
                     router: try off("router.weight"), fc_w: try off("experts_fc.weight"), fc_s: try off("experts_fc.scales"), fc_b: try off("experts_fc.biases"),
                     sh_w: try off("shared_fc.weight"), sh_s: try off("shared_fc.scales"), sh_b: try off("shared_fc.biases"),
                     bias: try off("expert_bias"), pw: pw, ps: ps, pb: pb, spw: spw, sps: sps, spb: spb)
+            case .none:
+                break
             }
             let sliding = kind == .sliding
             var layer = Layer(
-                i: i, kind: kind, qkvPipe: qkvPipe, mlpPipe: mlpPipe, attnCol: Int32(cols["attn\(i)"]!), attnK: attnK,
-                mlpCol: Int32(cols["mlp\(i)"]!), prep: blockPrep, qkv: qkvSegs, oproj: oproj, oFirst: blockStart,
+                i: i, pass: P.pass, kind: kind, qkvPipe: qkvPipe, mlpPipe: mlpPipe, attnCol: Int32(q.attn[P]!), attnK: attnK,
+                mlpCol: Int32(q.mlp[P] ?? 0), mlpK: mlpK, prep: blockPrep, qkv: qkvSegs, oproj: oproj, oFirst: blockStart,
                 qGain: try t(p + "attn.q_norm.weight").offset, kGain: try t(p + "attn.k_norm.weight").offset,
                 nGains: sliding ? 1 : 2, kvJobs: jobs, kOffset: kOff, vOffset: vOff, dense: dense, moe: moe)
             layer.premixed = premixed
+            layer.loopEnd = !second && i == loopEnd
+            (layer.sources, layer.append, layer.save, layer.bias) = (n, append, save, bias)
             layers.append(layer)
         }
-        // each MoE layer's reduce: plain, or with the next layer's attention mixes (when that layer
-        // is premixed and not a block start, whose prep writes them)
-        for i in c.moeLayers {
-            let next = i + 1
-            if next < c.layers && layers[next].premixed && !c.blockStart(next) {
-                let k = layers[next].attnK
-                layers[i].reduce = (try ctx.pipeline("moe_reduce", source: moeSource, macros: ["RG": reduceGroups, "MIXK": k]),
-                                    layers[next].attnCol)
+        // each MoE pass's reduce: plain, or with the next pass's attention mixes (when that one is
+        // premixed and not a block start, whose prep writes them)
+        for k in layers.indices where layers[k].moe != nil {
+            if k + 1 < layers.count && layers[k + 1].premixed && !c.blockStart(layers[k + 1].i) {
+                let next = layers[k + 1]
+                layers[k].reduce = (try ctx.pipeline("moe_reduce", source: moeSource, macros: ["RG": reduceGroups, "MIXK": next.attnK]), next.attnCol)
             } else {
-                layers[i].reduce = (try ctx.pipeline("moe_reduce", source: moeSource, macros: ["RG": reduceGroups]), 0)
+                layers[k].reduce = (try ctx.pipeline("moe_reduce", source: moeSource, macros: ["RG": reduceGroups]), 0)
             }
         }
         // layer 0's block before the engram (one source), then the rest of it after (the engram appended)
-        prep0 = try prep(n: c.sources(0), append: false, cols: layerCols[0])
+        prep0 = try prep(n: c.sources(0), append: false, cols: q.cols[Pass(i: 0, pass: 0)]!)
         prep1 = try prep(n: c.sources(1), append: false, cols: blockColumns(from: 1))
-        engramMix = try mix(n: c.sources(0), k: 1, hasX: true, norm: false, append: false, col: cols["engram"]!)
-        finalMix = try mix(n: c.finalSources, k: 1, hasX: true, norm: true, append: false, col: cols["final"]!)
+        engramMix = try mix(n: c.sources(0), k: 1, hasX: true, norm: false, append: false, col: q.engram)
+        finalMix = try mix(n: c.finalSources, k: 1, hasX: true, norm: true, append: false, col: q.final, bias: c.loop != nil)
         var end = 0
         engramSegs = [try seg("engram.w_k", end: &end, x: 0, y: 0), try seg("engram.w_v", end: &end, x: 0, y: d)]
         end = 0
@@ -618,6 +732,34 @@ public final class Engine: @unchecked Sendable {
         let w = try t("transformer.wte.weight"), s = try t("transformer.wte.scales"), b = try t("transformer.wte.biases")
         wte = (UInt64(w.offset), UInt64(s.offset), UInt64(b.offset))
         convWeight = try t("engram.conv_weight").offset
+        if c.loop != nil {
+            // loop_alpha and loop_src_bias as f32 (whatever the checkpoint stores them in)
+            let alpha = try floats("transformer.loop_alpha"), bias = try floats("transformer.loop_src_bias")
+            guard alpha.count == d, bias.count == 2 * nb else { throw EngineError.badFile("loop_alpha / loop_src_bias: \(alpha.count), \(bias.count)") }
+            loopAlpha = ctx.buffer(Float.self, count: d)
+            memcpy(loopAlpha!.contents(), alpha, d * 4)
+            var sb = [Float](repeating: 0, count: c.sourceSlots)
+            for n in 0 ..< nb {
+                sb[c.loopSlot + n] = bias[2 * n]
+                sb[c.loopSlot + nb + n] = bias[2 * n + 1]
+            }
+            srcBias = ctx.buffer(Float.self, count: c.sourceSlots)
+            memcpy(srcBias!.contents(), sb, sb.count * 4)
+            loopX = ctx.buffer(Float.self, count: 2 * nb * d)
+            pLoopStar = try ctx.pipeline("loop_star", source: kernel("mix"), macros: [   // (mix and prep compile alongside)
+                "NB": nb, "SLOT": c.loopSlot, "N": 1, "K": 1, "HAS_X": 0, "NORM": 0, "APPEND": 0])
+        }
+    }
+
+    /// A small tensor (bf16, f16 or f32) as floats.
+    func floats(_ name: String) throws -> [Float] {
+        let t = try t(name), n = t.shape.reduce(1, *), p = W.contents() + t.offset
+        switch t.dtype {
+        case "F32": return (0 ..< n).map { p.load(fromByteOffset: $0 * 4, as: Float.self) }
+        case "BF16": return (0 ..< n).map { BF16.float(p.load(fromByteOffset: $0 * 2, as: UInt16.self)) }
+        case "F16": return (0 ..< n).map { Float(p.load(fromByteOffset: $0 * 2, as: Float16.self)) }
+        default: throw EngineError.badFile("\(name): \(t.dtype)")
+        }
     }
 
     private func buildQueries() throws {
@@ -636,7 +778,7 @@ public final class Engine: @unchecked Sendable {
         let pT = try ctx.pipeline("nibble_transpose", source: source), p16 = try ctx.pipeline("transpose16", source: source)
         for i in c.moeLayers {
             let cb = ctx.queue.makeCommandBuffer()!, enc = cb.makeComputeCommandEncoder()!
-            let m = layers[i].moe!
+            let m = layers.first { $0.i == i && $0.pass == 0 }!.moe!
             let p = "transformer.h.\(i).mlp."
             func words(_ name: String, to: UInt64, e: Int, r: Int, c: Int) throws {
                 enc.setComputePipelineState(pT)
@@ -778,11 +920,26 @@ public final class Engine: @unchecked Sendable {
         enc.setBuffer(hs, offset: 0, index: 3)
         var col = m.col
         enc.setBytes(&col, length: 4, index: 4)
+        if m.bias { enc.setBuffer(srcBias!, offset: 0, index: 5) }
         dispatch(enc, "mix", MTLSize(width: 1, height: 1, depth: 1), MTLSize(width: 1024, height: 1, depth: 1))
         debugCopy(enc, m.k)
     }
 
-    private func encodePrep(_ enc: StepEncoder, _ p: (pipe: MTLComputePipelineState, col: Int32, count: Int)) {
+    /// The loop's end: each looped block's second source b* = b + loop_alpha (b' - b) into its slot.
+    private func encodeLoopStar(_ enc: StepEncoder) {
+        enc.label = "loop"
+        enc.setComputePipelineState(pLoopStar!)
+        enc.setBuffer(state, offset: 0, index: 0)
+        enc.setBuffer(loopX!, offset: 0, index: 1)
+        enc.setBuffer(x, offset: 0, index: 2)
+        enc.setBuffer(loopAlpha!, offset: 0, index: 3)
+        var ts = Int32(1)
+        enc.setBytes(&ts, length: 4, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        barrier(enc)
+    }
+
+    private func encodePrep(_ enc: StepEncoder, _ p: Prep) {
         enc.setComputePipelineState(p.pipe)
         enc.setBuffer(state, offset: 0, index: 0)
         enc.setBuffer(queries, offset: 0, index: 1)
@@ -792,6 +949,8 @@ public final class Engine: @unchecked Sendable {
         var c = p.col
         enc.setBytes(&c, length: 4, index: 5)
         enc.setBuffer(hs, offset: 0, index: 6)
+        if let sb = srcBias { enc.setBuffer(sb, offset: 0, index: 7) }
+        if p.save >= 0 { enc.setBuffer(loopX!, offset: p.save * config.hidden * 4, index: 8) }
         dispatch(enc, "prep", MTLSize(width: p.count, height: 1, depth: 1), MTLSize(width: 256, height: 1, depth: 1))
         barrier(enc)
     }
@@ -838,7 +997,7 @@ public final class Engine: @unchecked Sendable {
     static let shortKeys = envMacros("EMBLA_CHUNKS")["SHORT"] ?? 512
 
     /// attn_sparse8's chunking: sparseCH keys (at most 256).
-    private func sparseChunks(_ keys: Int) -> (ch: Int, c: Int) {
+    func sparseChunks(_ keys: Int) -> (ch: Int, c: Int) {
         (sparseCH, (keys + sparseCH - 1) / sparseCH)
     }
 
@@ -850,6 +1009,7 @@ public final class Engine: @unchecked Sendable {
 
     /// With `kvOnly`, only the layer's q/k/v GEMV and its k/v append (a prompt token's last layer).
     private func encodeAttention(_ enc: StepEncoder, _ L: Layer, pos: Int, kvOnly: Bool = false) {
+        if L.loopEnd { encodeLoopStar(enc) }
         if let p = L.prep { encodePrep(enc, p) }
         if L.premixed {
             gemv(enc, L.qkv, epi: 0, x: hs, y: qkv, part: "qkv", plain: L.qkvPipe)
@@ -956,8 +1116,9 @@ public final class Engine: @unchecked Sendable {
     }
 
     private func encodeMLP(_ enc: StepEncoder, _ L: Layer) {
+        guard let mlpPipe = L.mlpPipe else { return }   // a layer (or pass) without an MLP
         if let (fc, proj) = L.dense {
-            gemv(enc, fc, epi: 1, x: hs, y: hmlp, part: "dense", mix: L.mlpPipe, col: L.mlpCol)
+            gemv(enc, fc, epi: 1, x: hs, y: hmlp, part: "dense", mix: mlpPipe, col: L.mlpCol)
             debugCopy(enc, 1)
             barrier(enc)
             gemv(enc, proj, epi: 2, x: hmlp, y: x, part: "dense")
@@ -966,7 +1127,7 @@ public final class Engine: @unchecked Sendable {
         }
         var mw = L.moe!
         if !skip.contains("router") {
-            enc.setComputePipelineState(L.mlpPipe)
+            enc.setComputePipelineState(mlpPipe)
             enc.setBuffer(W, offset: 0, index: 0)
             enc.setBytes(&mw, length: MemoryLayout<MoEWeights>.size, index: 1)
             enc.setBuffer(queries, offset: 0, index: 2)
@@ -980,7 +1141,7 @@ public final class Engine: @unchecked Sendable {
             var col = L.mlpCol
             enc.setBytes(&col, length: 4, index: 10)
             dispatch(enc, "router", MTLSize(width: config.experts / routerRows, height: 1, depth: 1), MTLSize(width: 32 * routerRows, height: 1, depth: 1))
-            debugCopy(enc, 1)
+            debugCopy(enc, L.mlpK)
             if Self.sharedBeside && !skip.contains("moe") {   // no barrier: beside the router
                 enc.setComputePipelineState(pShared)
                 setMoEBuffers(enc, &mw, col: L.mlpCol)
@@ -1040,7 +1201,7 @@ public final class Engine: @unchecked Sendable {
     /// `config.prefillLayers` (16 in Embla 1):
     /// every key and value the decode half will read projects a mix of layers 0 to 16 (layers 20,
     /// 24 and 28 take theirs from layers 16 and 7), so layers 16 to 31 run only for the last token.
-    private func encodeStep(pos: Int, prompt: Bool = false) -> (MTLCommandBuffer, MTLCommandBuffer) {
+    func encodeStep(pos: Int, prompt: Bool = false) -> (MTLCommandBuffer, MTLCommandBuffer) {
         encPos = pos
         debugCount = 0
         let first = chainedCommandBuffer()
@@ -1067,7 +1228,7 @@ public final class Engine: @unchecked Sendable {
         enc = StepEncoder(rest, serial: Self.serial, profiler: profiler)
         encodeEngram(enc, pos: pos)
         for L in layers.dropFirst() {
-            if prompt && L.i == config.prefillLayers {
+            if prompt && L.i == config.prefillLayers && L.pass == 0 {
                 encodeAttention(enc, L, pos: pos, kvOnly: true)
                 enc.endEncoding()
                 endChained(rest)
@@ -1114,7 +1275,10 @@ public final class Engine: @unchecked Sendable {
     public private(set) var prefillSeconds = 0.0
     /// Prefill in batches (the prompt's matrices as GEMMs); EMBLA_BATCH=0 runs the prompt as decode steps.
     public var batchedPrefill = ProcessInfo.processInfo.environment["EMBLA_BATCH"] != "0"
-    lazy var prefiller: Prefill = try! Prefill(self)
+    lazy var prefiller: Prefill = { prefillerMade = true; return try! Prefill(self) }()
+    var prefillerMade = false
+    /// The batched prefill's buffers, if it was made.
+    var prefillerBytes: Int { prefillerMade ? prefiller.bytes : 0 }
     /// Profiling only: prefill dispatch categories to encode twice (see Prefill.twice).
     public var prefillTwice: Set<String> { get { prefiller.twice } set { prefiller.twice = newValue } }
     /// The last batched prefill: GPU seconds, and CPU seconds reading engram rows.
@@ -1198,7 +1362,7 @@ public final class Engine: @unchecked Sendable {
     public private(set) var latency = (0.0, 0.0, 0.0)
 
     /// Reads position p's engram rows into e[p % engramRing] and signals them.
-    private func readEngram(_ p: Int) {
+    func readEngram(_ p: Int) {
         let t0 = DispatchTime.now().uptimeNanoseconds
         defer { engramSeconds += Double(DispatchTime.now().uptimeNanoseconds - t0) * 1e-9 }
         table.read(rows: table.rows([knownToken(p - 2), knownToken(p - 1), knownToken(p)]), into: e.contents().assumingMemoryBound(to: UInt16.self) + p % Self.engramRing * config.hidden)
@@ -1210,7 +1374,7 @@ public final class Engine: @unchecked Sendable {
     /// Returns the step's token: from the polled word, which carries it ((pos + 1) << 16 | token),
     /// or from `tokens` once the step has completed. A step whose command buffer failed stops
     /// here, as a failed prefill does: its token would be whatever `tokens` held (0), not an answer.
-    private func awaitStep(_ p: Int, _ cb: MTLCommandBuffer) -> Int {
+    func awaitStep(_ p: Int, _ cb: MTLCommandBuffer) -> Int {
         if poll {
             let done = UnsafeMutableRawPointer(greedy.contents()).assumingMemoryBound(to: UInt32.self)
             let want = UInt32((p + 1) & 0xFFFF)
@@ -1441,4 +1605,52 @@ public struct Sampling: Sendable, Equatable {
     }
 
     public var isGreedy: Bool { temperature <= 0 || topP <= 0 }
+}
+
+extension Engine {
+    /// Bytes the engine holds, by what for: the mapped weights (file-backed, paged in from the SSD
+    /// as they are read), the MoE down projections' neuron-major copy, the caches (the loop's rings
+    /// apart), the batched prefill's buffers (once a prompt has used it), the step's activations,
+    /// and the prefix cache's stored sequences.
+    public var memoryBreakdown: [(String, Int)] {
+        let c = config, loopRings = (c.loop?.count ?? 0) * 2 * c.slidingKVHeads * Self.ring * c.headDim * 2
+        var acts = [state, x, hs, qkv, o, hmlp, rlogits, route, part, apart, counter, scores, sel, e, ekv, hist,
+                    tokens, greedy, m0, stats, logits, sampleScratch, dots].reduce(0) { $0 + $1.length }
+        acts += (queries?.length ?? 0) + [loopX, loopAlpha, srcBias].reduce(0) { $0 + ($1?.length ?? 0) }
+        return [("weights (mapped file)", W.length), ("MoE down projections (neuron-major)", nm?.length ?? 0),
+                ("KV caches", cache.length - loopRings), ("loop's KV rings", loopRings),
+                ("prefill buffers", prefillerBytes), ("step activations", acts), ("prefix cache store", prefixStore.bytes)]
+    }
+}
+
+extension Engine {
+    /// Debugging: the KV caches' first `positions` rows of each kv head, by region ("sliding L", "loop L",
+    /// "full L"; k then v), as floats (bf16 caches only: EMBLA_KV8=0).
+    public func dumpCaches(positions: Int) -> [(String, [Float])] {
+        precondition(!Self.kv8, "dumpCaches reads bf16 caches (EMBLA_KV8=0)")
+        let c = config, hd = c.headDim
+        let out = ctx.device.makeBuffer(length: cache.length, options: .storageModeShared)!
+        let cb = ctx.queue.makeCommandBuffer()!, b = cb.makeBlitCommandEncoder()!
+        b.copy(from: cache, sourceOffset: 0, to: out, destinationOffset: 0, size: cache.length)
+        b.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+        let p = out.contents()
+        func rows(_ off: Int, heads: Int, stride: Int) -> [Float] {
+            var v: [Float] = []
+            for h in 0 ..< heads { for r in 0 ..< positions { for d in 0 ..< hd {
+                v.append(BF16.float(p.load(fromByteOffset: off + ((h * stride + r) * hd + d) * 2, as: UInt16.self)))
+            } } }
+            return v
+        }
+        var res: [(String, [Float])] = []
+        let sl = (0 ..< c.layers).filter { c.attention[$0] == .sliding }.map { "sliding \($0)" } + (c.loop.map { $0.map { "loop \($0)" } } ?? [])
+        for (name, (k, v)) in zip(sl, slidingRegions) {
+            res.append((name + " k", rows(k, heads: c.slidingKVHeads, stride: Self.ring)))
+            res.append((name + " v", rows(v, heads: c.slidingKVHeads, stride: Self.ring)))
+        }
+        for (i, (k, v)) in zip((0 ..< c.layers).filter { c.attention[$0] == .full }, fullRegions) {
+            res.append(("full \(i) k", rows(k, heads: c.kvHeads, stride: maxContext)))
+            res.append(("full \(i) v", rows(v, heads: c.kvHeads, stride: maxContext)))
+        }
+        return res
+    }
 }

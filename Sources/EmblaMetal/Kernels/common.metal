@@ -214,3 +214,85 @@ inline void mix_input(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+
+// --------------------------------------------------------------------------- key selection
+constant constexpr int SEL_TOPK = 1024, SEL_RECENT = 128, SELT = 1024;
+
+inline uint order_bits(float f) {
+    const uint u = as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/// Exclusive prefix sum over the threadgroup's SELT values, and the total.
+inline uint scan_excl(uint v, threadgroup uint* buf, uint t, uint lane, uint sg, thread uint& total) {
+    const uint incl = simd_prefix_inclusive_sum(v);
+    if (lane == 31) buf[sg] = incl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const uint s = buf[lane];
+        const uint p = simd_prefix_inclusive_sum(s);
+        buf[lane] = p - s;
+        if (lane == 31) buf[32] = p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = buf[sg] + incl - v;
+    total = buf[32];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+/// The selection of one query (a threadgroup of SELT threads): `S` keys' scores `sc` -> row indices `out`
+/// [SEL_TOPK + SEL_RECENT]. Shared by the decode step (select_keys) and verification chunks (select_keys_b).
+inline void select_rows(device const float* sc, device uint* out, const int S, threadgroup atomic_uint* hist,
+                        threadgroup uint* buf, threadgroup uint* sel, uint t, uint lane, uint sg)
+{
+    const int n = S - SEL_RECENT;
+
+
+    uint prefix = 0, mask = 0, k = SEL_TOPK;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (t < 256) atomic_store_explicit(&hist[t], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = int(t); j < n; j += SELT) {
+            const uint b = order_bits(sc[j]);
+            if ((b & mask) == prefix) atomic_fetch_add_explicit(&hist[(b >> shift) & 255u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // counts at or above each digit, from the top: the digit whose bucket holds the k-th largest
+        if (sg == 0) {
+            uint c[8], s = 0;
+            for (int i = 0; i < 8; i++) { c[i] = atomic_load_explicit(&hist[255 - (lane * 8 + i)], memory_order_relaxed); s += c[i]; }
+            uint above = simd_prefix_exclusive_sum(s);
+            for (int i = 0; i < 8; i++) {
+                const uint d = 255 - (lane * 8 + i);
+                if (above < k && above + c[i] >= k) { sel[0] = d; sel[1] = above; }
+                above += c[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= sel[0] << shift;
+        mask |= 255u << shift;
+        k -= sel[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // prefix is the SEL_TOPK-th largest; take every key above it and the first k equal to it
+    const int per = (n + SELT - 1) / SELT, j0 = int(t) * per, j1 = min(n, j0 + per);
+    uint gt = 0, eq = 0;
+    for (int j = j0; j < j1; j++) {
+        const uint b = order_bits(sc[j]);
+        gt += b > prefix;
+        eq += b == prefix;
+    }
+    uint ngt, neq;
+    const uint gpos = scan_excl(gt, buf, t, lane, sg, ngt);
+    uint epos = scan_excl(eq, buf, t, lane, sg, neq);
+    uint g = gpos;
+    for (int j = j0; j < j1; j++) {
+        const uint b = order_bits(sc[j]);
+        if (b > prefix) out[g++] = uint(j);
+        else if (b == prefix) {
+            if (epos < k) out[ngt + epos] = uint(j);
+            epos++;
+        }
+    }
+    for (int j = int(t); j < SEL_RECENT; j += SELT) out[SEL_TOPK + j] = uint(n + j);}

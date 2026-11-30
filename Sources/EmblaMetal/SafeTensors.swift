@@ -15,6 +15,8 @@ public final class SafeTensors: @unchecked Sendable {
     public let url: URL
     public let buffer: MTLBuffer
     public let tensors: [String: Tensor]
+    /// The header's `__metadata__` (string values only).
+    public let metadata: [String: String]
     private let base: UnsafeMutableRawPointer
     private let mappedLength: Int
 
@@ -52,6 +54,7 @@ public final class SafeTensors: @unchecked Sendable {
             tensors[name] = Tensor(dtype: dtype, shape: shape, offset: 8 + headerLength + off[0], byteCount: off[1] - off[0])
         }
         self.tensors = tensors
+        metadata = json["__metadata__"] as? [String: String] ?? [:]
     }
 
     deinit { munmap(base, mappedLength) }

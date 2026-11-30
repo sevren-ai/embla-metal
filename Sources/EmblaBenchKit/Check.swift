@@ -60,3 +60,31 @@ func runGen(_ args: [String]) throws {
         print(String(format: "  all     %6.0f µs a token", base / Double(p - 1) * 1e6))
     }
 }
+
+/// `embla-bench cachediff <model dir> <tokens.txt> <prompt length>`: the KV caches after a prompt
+/// prefilled in batches against the same prompt run as decode steps (EMBLA_KV8=0): per region, the
+/// largest difference relative to the largest value, over the batched part's positions.
+func runCacheDiff(_ args: [String]) throws {
+    let tokens = try String(contentsOfFile: args[1], encoding: .utf8).split(whereSeparator: \.isWhitespace).map { Int($0)! }
+    let p = Int(args[2])!
+    func run(_ batched: Bool) throws -> [(String, [Float])] {
+        let engine = try Engine(modelDirectory: URL(fileURLWithPath: args[0]), maxContext: 4096)
+        engine.batchedPrefill = batched
+        _ = engine.generate(prompt: Array(tokens[..<p]), count: 1)
+        return engine.dumpCaches(positions: p - 1)
+    }
+    let a = try run(true), b = try run(false)
+    for ((name, x), (_, y)) in zip(a, b) {
+        let m = x.map(abs).max() ?? 0, d = zip(x, y).map { abs($0 - $1) }.max() ?? 0
+        print(String(format: "%-14@ max %8.3f  max diff %8.4f  (%.2f%%)", name as NSString, m, d, m > 0 ? d / m * 100 : 0))
+        if let want = ProcessInfo.processInfo.environment["EMBLA_DIFF_ROWS"], name.hasPrefix(want) {
+            let hd = 128, n = p - 1
+            for r in 0 ..< min(n, 6) {
+                let xr = x[(r * hd) ..< ((r + 1) * hd)], yr = y[(r * hd) ..< ((r + 1) * hd)]
+                print(String(format: "    row %d: batched %@  decode %@  max diff %.3f", r, xr.prefix(4).map { String(format: "%.3f", $0) }.joined(separator: " "),
+                             yr.prefix(4).map { String(format: "%.3f", $0) }.joined(separator: " "), zip(xr, yr).map { abs($0 - $1) }.max()!))
+            }
+        }
+    }
+}
+

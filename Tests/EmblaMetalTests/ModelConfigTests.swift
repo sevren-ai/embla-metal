@@ -69,3 +69,50 @@ func parse(_ c: [String: Any]) throws -> ModelConfig {
     j.removeValue(forKey: "kv_sources")
     #expect(throws: EngineError.self) { try parse(j) }
 }
+
+/// Embla 1.1's config (Embla 1 with an encoder loop, router mixes, L16's own K/V mix and MLP-less layers).
+func embla11Config() -> [String: Any] {
+    var j = embla1Config()
+    j["kv_sources"] = ["7": 7, "16": 16, "20": 16, "24": 16, "28": 16]
+    j["kv_mix_layers"] = [16]
+    j["moe_router_mix"] = true
+    j["moe_router_mix_layers"] = 12
+    j["loop_layers"] = [8, 16]
+    j["loop_passes"] = 2
+    j["loop_pass_form"] = "full"
+    j["loop_mlp_skip_layers"] = [14, 15]
+    var mlp = ["dense"] + [String](repeating: "sparse", count: 31)
+    for i in [1, 6, 7] { mlp[i] = "none" }
+    j["mlp_layer_types"] = mlp
+    return j
+}
+
+@Test func embla11DerivesItsLayout() throws {
+    let c = try parse(embla11Config())
+    #expect(c.unknownOptions.isEmpty)
+    try Engine.check(c)
+    #expect(c.loop == 8 ..< 16 && c.loopBlocks == 2 && c.loopSlot == 4)
+    #expect(c.bridges == [16: [20, 24, 28]])
+    #expect(c.attentionMixes(16) == 5 && c.attentionMixes(7) == 1)
+    #expect((0 ..< 32).filter(c.hasRouterMix) == [2, 3, 4, 5] + Array(8 ..< 16))
+    #expect(c.mixSlots == 5)
+    // sources: the first pass as Embla 1's up to the loop's end, then the two b* after it
+    #expect(c.sources(15) == 5 && c.sources(16) == 8 && c.finalSources == 11 && c.sourceSlots == 11)
+    #expect(c.loopSources(8) == 6 && c.loopSources(12) == 7)
+    #expect(c.moeLayers == [2, 3, 4, 5] + Array(8 ..< 32))
+    #expect(!c.loopHasMLP(14) && c.loopHasMLP(13) && !c.hasMLP(1))
+    // the passes: 0 ..< 16, the loop's 8 ..< 16 again, then 16 ..< 32
+    let p = Engine.passes(c)
+    #expect(p.count == 40 && p[16] == Engine.Pass(i: 8, pass: 1) && p[24] == Engine.Pass(i: 16, pass: 0))
+    // columns: 77 first-pass queries, engram and final, then 20 for the loop
+    #expect(Engine.queryColumns(c) == 99)
+}
+
+@Test func aLoopTheEngineDoesNotRunIsRefused() throws {
+    var j = embla11Config()
+    j["loop_layers"] = [16, 24]   // past the prefill half, and full layers in it
+    #expect(throws: EngineError.self) { try Engine.check(parse(j)) }
+    j = embla11Config()
+    j["loop_pass_form"] = "shared"
+    #expect(try parse(j).unknownOptions == ["loop_pass_form"])
+}
